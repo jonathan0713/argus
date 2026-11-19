@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "kb"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "jobq"))
+import jobq  # noqa: E402
 import kb  # noqa: E402
 
 STATUS_ZH = "docs/STATUS.zh-TW.md"
@@ -58,6 +60,24 @@ def job_rows(jobs: list[dict], now: float) -> list[dict]:
         rows.append({"id": j["id"], "name": j["name"], "state": j["state"], "lane": j["lane"],
                      "started": stamp(j.get("started")), "minutes": minutes, "reason": j.get("reason") or "",
                      "after": ",".join(j.get("after") or [])})
+    return rows
+
+
+def schedule_rows(jobs: list[dict], now: float) -> list[dict]:
+    """What is running and queued, in the order it should run: expected start and end (clock times, "" when there
+    is no honest estimate), the minutes assumed and where they come from. jobq's own schedule, not a second one."""
+    plan = jobq.schedule(jobs, now)
+    rows = []
+    for j in jobs:
+        e = plan.get(j["id"])
+        if not e:
+            continue
+        rows.append({"id": j["id"], "name": j["name"], "state": j["state"], "lane": j["lane"],
+                     "progress": f"{e['progress'][0]}/{e['progress'][1]}" if e["progress"] else "",
+                     "start": stamp(e["start"]), "end": stamp(e["end"]),
+                     "minutes": round(e["minutes"]) if e["minutes"] is not None else None, "basis": e["basis"],
+                     "_order": (e["start"] is None, e["start"] or 0, int(j["id"]))})
+    rows.sort(key=lambda r: r.pop("_order"))
     return rows
 
 
@@ -188,6 +208,9 @@ def snapshot(root: Path, qdir: Path, mount: str, now: float) -> dict:
     day_ago = now - 86400
     recent = [j for j in jobs if (j.get("ended") or 0) > day_ago]
     usage = usage_rows(jobs, now)
+    os.environ.setdefault("JOBQ_DIR", str(qdir))      # jobq reads its logs for progress lines
+    plan = schedule_rows(jobs, now)
+    heavy = [r for r in plan if r["lane"] == "heavy"]
     summary = {
         "snapshot_at": stamp(now),
         "running": sum(j["state"] == "running" for j in jobs),
@@ -195,6 +218,8 @@ def snapshot(root: Path, qdir: Path, mount: str, now: float) -> dict:
         "failed_24h": sum(j["state"] == "failed" for j in recent),
         "done_24h": sum(j["state"] == "done" for j in recent),
         "heavy_hours_today": usage[-1]["heavy_hours"],
+        "queue_ends": max((r["end"] for r in heavy), default="") if heavy and all(r["end"] for r in heavy) else "",
+        "no_estimate": sum(not r["end"] for r in plan),
         "unpushed_branches": sum(b["flag"] == "push" for b in branches),
         "open_prs": len(prs),
         "stale_prs": sum(p["age_days"] > 2 and not p["draft"] for p in prs),
@@ -206,7 +231,7 @@ def snapshot(root: Path, qdir: Path, mount: str, now: float) -> dict:
         "away": (Path.home() / ".claude" / "away").exists(),
         **disk(mount),
     }
-    return {"summary": [summary], "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
+    return {"summary": [summary], "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
             "lines": status_lines(text), "attention": attention_rows(jobs, prs, branches, decisions, now)}
 
 

@@ -78,3 +78,16 @@ def test_attention_lists_recent_failures_stale_prs_unpushed_branches_and_decisio
     assert [(r["kind"], r["what"]) for r in rows] == [
         ("failed_job", "jobq 7 job7"), ("stale_pr", "#5 old pr"), ("unpushed", "claude/x"),
         ("decision", "pick a benchmark")]
+
+
+def test_schedule_rows_are_in_running_order_with_clock_times(tmp_path, monkeypatch):
+    monkeypatch.setenv("JOBQ_DIR", str(tmp_path))
+    now = ts("2026-11-20 12:00")
+    base = {"prio": 0, "after": [], "script": "run.sh", "attempt": 1}
+    jobs = [{**job("1", "running", "2026-11-20 11:50"), **base, "expect_min": 30},
+            {**job("2", "queued", "2026-11-20 11:00"), **base, "started": None, "expect_min": 15},
+            {**job("3", "queued", "2026-11-20 11:00"), **base, "started": None, "script": "other.sh"}]
+    rows = sn.schedule_rows(jobs, now)
+    assert [(r["id"], r["start"][-5:], r["end"][-5:]) for r in rows] == [
+        ("1", "11:50", "12:20"), ("2", "12:20", "12:35"), ("3", "12:35", "")]
+    assert rows[0]["basis"] == "declared" and rows[2]["basis"] == "unknown" and rows[2]["minutes"] is None
