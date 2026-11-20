@@ -1,0 +1,1064 @@
+#!/usr/bin/python3
+"""lab project board: a desktop app (PyQt5) for the owner. What runs now and when it ends, what comes next, what
+needs the owner.
+
+    /usr/bin/python3 scripts/board/app.py                 # run it
+    /usr/bin/python3 scripts/board/app.py --install       # a launcher in the app menu and on the desktop
+    /usr/bin/python3 scripts/board/app.py --install --autostart   # and start it at login
+    /usr/bin/python3 scripts/board/app.py --uninstall
+
+The look follows airport conventions, the way Flighty (Apple Design Award 2023, Interaction) treats a flight: the
+running job is a route from its start time to its expected end with a marker moving along it, a status word says
+whether it is on time, and the queue is a departures list. One accent colour for times; green, red only for status.
+
+It reads the same snapshot as the claude.ai board (`snapshot.py`), in a background thread every 30 seconds; branches
+and pull requests, which ask git and GitHub, every 5 minutes. It only reads: no job is started, stopped or changed
+from here. It needs the system Python (PyQt5 comes with it on this machine); no package is installed.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import signal
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import snapshot as sn  # noqa: E402
+
+REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
+APP_ID = "lab-board"
+
+STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執行中", "warn"), "queued": ("排隊中", ""),
+         "cancelled": ("已取消", ""), "blocked": ("被擋住", "bad")}
+KIND = {"failed_job": ("工作失敗", "bad"), "stale_pr": ("PR 待合併", "warn"), "unpushed": ("未推送", "warn"),
+        "decision": ("待你決定", "info")}
+FLAG = {"push": "超過一天未推送", "merge": "超過兩天未合併"}
+STATUS_WORD = {"on_time": ("準時", "ok"), "late": ("已超時", "bad"), "unknown": ("沒有估計", "muted"), "idle": ("空閒", "muted")}
+
+
+# ---------------------------------------------------------------- text, without a display (tested)
+
+def hhmm(stamp: str | None) -> str:
+    return (stamp or "")[11:16]
+
+
+def epoch(stamp: str | None) -> float | None:
+    return datetime.strptime(stamp, "%Y-%m-%d %H:%M").timestamp() if stamp else None
+
+
+def span(minutes: float | None) -> str:
+    """A length of time the way a person says it: 45 分鐘, 2 小時 5 分, 不到 1 分鐘."""
+    if minutes is None:
+        return ""
+    m = round(minutes)
+    if m < 1:
+        return "不到 1 分鐘"
+    if m < 60:
+        return f"{m} 分鐘"
+    return f"{m // 60} 小時" + (f" {m % 60} 分" if m % 60 else "")
+
+
+def when(stamp: str | None, now: float) -> str:
+    """A clock time with the day only when it is not today: 03:56, 明天 02:10, 11-23 09:00."""
+    if not stamp:
+        return ""
+    day = datetime.strptime(stamp[:10], "%Y-%m-%d").date()
+    gap = (day - datetime.fromtimestamp(now).date()).days
+    lead = {0: "", 1: "明天 ", -1: "昨天 "}.get(gap, stamp[5:10] + " ")
+    return lead + stamp[11:16]
+
+
+def headline(data: dict, now: float) -> str:
+    """The whole board in one or two plain sentences."""
+    s = data["summary"][0]
+    if s["running"]:
+        first = f"現在有 {s['running']} 個工作在跑"
+        first += f"，後面排了 {s['queued']} 個" if s["queued"] else "，後面沒有排隊的工作"
+        if s["queue_ends"]:
+            first += f"，預計 {when(s['queue_ends'], now)} 全部跑完。"
+        elif s["no_estimate"]:
+            first += f"；其中 {s['no_estimate']} 個沒有時間估計，算不出什麼時候跑完。"
+        else:
+            first += "。"
+    elif s["queued"]:
+        first = f"目前沒有工作在跑，但有 {s['queued']} 個在排隊（在等資源或等前一步）。"
+    else:
+        first = "佇列是空的，GPU 現在可以用。"
+    needs = [f"{n} 個{label}" for label, n, _ in attention_counts(data) if label != "待你決定"]
+    decisions = sum(r["kind"] == "decision" for r in data["attention"])
+    second = ("需要你看的：" + "、".join(needs) + "。") if needs else "沒有需要你馬上處理的事。"
+    if decisions:
+        second += f"另有 {decisions} 件事等你決定。"
+    return first + second
+
+
+def last_done(data: dict) -> str:
+    """The most recent job that finished, for the idle card."""
+    for r in data["jobs"]:
+        if r["state"] == "done" and r["started"]:
+            return f"上一個完成的工作：{r['name']}（{r['started'][11:16]} 開始，跑了 {span(r['minutes'])}）"
+    return ""
+
+
+def basis_text(basis: str | None) -> str:
+    b = basis or ""
+    late = "（已超時）" if "overdue" in b else ""
+    if b == "progress":
+        return "依目前進度"
+    if b.startswith("declared"):
+        return "排工作時申報" + late
+    if b.startswith("history"):
+        return "同類工作的歷史" + late
+    if b == "waits on a failed job":
+        return "前一個工作失敗，不會執行"
+    return "沒有估計"
+
+
+def branch_state(state: str) -> str:
+    known = {"local only": "只在本機", "pushed": "已推送", "merged": "已合併", "merged, dirty": "已合併（有未提交的變更）"}
+    return known.get(state, state.replace(" unpushed", " 個未推送"))
+
+
+def now_view(data: dict, now: float) -> dict:
+    """The running job as a route: where it started, where it should end, how far along, and whether it is on time."""
+    running = [r for r in data["schedule"] if r["state"] == "running"]
+    s = data["summary"][0]
+    if not running:
+        idle = "沒有工作在跑，但有工作在排隊（等資源或等前一步）" if s["queued"] else "佇列是空的，沒有工作在跑"
+        return {"running": False, "title": "現在", "name": idle, "eta": "", "elapsed": "", "progress": None, "basis": "",
+                "id": "", "start": "", "end": "", "fraction": None, "remaining": "", "status": "idle"}
+    r = running[0]
+    started = epoch(r["start"]) or now
+    end = epoch(r["end"])
+    done_total = tuple(int(x) for x in r["progress"].split("/")) if r["progress"] else None
+    planned = started + r["minutes"] * 60 if r["minutes"] is not None else None
+    if end is not None:
+        status = "on_time"
+        remaining = "還有 " + span(max(0.0, (end - now) / 60))
+        fraction = done_total[0] / done_total[1] if done_total else (now - started) / max(60.0, end - started)
+    elif planned is not None:                      # ran past its estimate: no honest end time
+        status, fraction = "late", 1.0
+        remaining = "比預計晚了 " + span(max(0.0, (now - planned) / 60))
+    else:
+        status, fraction, remaining = "unknown", None, ""
+    return {"running": True, "title": f"現在在跑　#{r['id']}", "name": r["name"], "id": r["id"],
+            "eta": f"預計 {hhmm(r['end'])} 結束" if r["end"] else "沒有預計結束時間",
+            "elapsed": "已跑 " + span(max(0.0, (now - started) / 60)), "progress": done_total,
+            "basis": "估計依據：" + basis_text(r["basis"]) + (f"（全程約 {span(r['minutes'])}）" if r["minutes"] is not None else ""),
+            "start": hhmm(r["start"]), "end": hhmm(r["end"]) or (time.strftime("%H:%M", time.localtime(planned)) if planned else ""),
+            "fraction": None if fraction is None else min(1.0, max(0.0, fraction)), "remaining": remaining, "status": status}
+
+
+def queue_line(data: dict, now: float) -> str:
+    s = data["summary"][0]
+    if not data["schedule"]:
+        return "目前沒有正在跑或排隊中的工作。"
+    if s["queue_ends"]:
+        return f"預計 {when(s['queue_ends'], now)} 全部跑完"
+    return f"{s['no_estimate']} 個工作沒有時間估計"
+
+
+def bar_text(data: dict, now: float) -> str:
+    """One line for the small bar and the tray icon's tooltip."""
+    v = now_view(data, now)
+    if not v["running"]:
+        return v["name"]
+    progress = f"　{v['progress'][0]}/{v['progress'][1]}" if v["progress"] else ""
+    return f"{v['name']}　{v['eta']}　{v['elapsed']}{progress}"
+
+
+def departures(data: dict) -> list[dict]:
+    """The queue as a departures list: when each waiting job should start, how long it takes, on what basis."""
+    return [{"time": hhmm(r["start"]), "id": r["id"], "name": r["name"], "length": span(r["minutes"]),
+             "note": basis_text(r["basis"]), "blocked": r["basis"] == "waits on a failed job",
+             "tip": f"#{r['id']}　{r['name']}\n" + (f"預計 {hhmm(r['start'])} 開始" if r["start"] else "開始時間還算不出來")
+                    + (f"，{hhmm(r['end'])} 結束" if r["end"] else "") + f"\n估計依據：{basis_text(r['basis'])}\n點兩下開啟這個工作的 log"}
+            for r in data["schedule"] if r["state"] == "queued"]
+
+
+def attention_counts(data: dict) -> list[tuple[str, int, str]]:
+    """(label, how many, tone) per kind of thing that needs the owner, in a fixed order, zero counts left out."""
+    out = []
+    for kind, (label, tone) in KIND.items():
+        n = sum(r["kind"] == kind for r in data["attention"])
+        if n:
+            out.append((label, n, tone))
+    return out
+
+
+def tables(data: dict) -> dict[str, tuple[list[str], list[list], list[str | None]]]:
+    """Per detail page: headers, rows of plain values, and each row's tone (ok, warn, bad or None)."""
+    def tone(state):
+        return STATE.get(state, (state, ""))[1] or None
+    branches = [r for r in data["branches"] if r["branch"] != "main" or r["ahead"]]   # main itself only when it is ahead
+    return {
+        "schedule": (["#", "名稱", "狀態", "進度", "開始", "結束", "分", "依據"],
+                     [[r["id"], r["name"], STATE.get(r["state"], (r["state"],))[0], r["progress"], hhmm(r["start"]),
+                       hhmm(r["end"]), r["minutes"], basis_text(r["basis"])] for r in data["schedule"]],
+                     [tone(r["state"]) for r in data["schedule"]]),
+        "jobs": (["#", "名稱", "狀態", "開始", "分", "原因"],
+                 [[r["id"], r["name"], STATE.get(r["state"], (r["state"],))[0], (r["started"] or "")[5:], r["minutes"],
+                   r["reason"]] for r in data["jobs"]], [tone(r["state"]) for r in data["jobs"]]),
+        "branches": (["分支", "最後 commit", "領先", "狀態", "提醒", "PR"],
+                     [[r["branch"], r["last"], r["ahead"], branch_state(r["state"]), FLAG.get(r["flag"], ""), r["pr"]]
+                      for r in branches], ["warn" if r["flag"] else None for r in branches]),
+        "prs": (["#", "標題", "已開天數", "草稿"],
+                [[r["number"], r["title"], r["age_days"], "是" if r["draft"] else ""] for r in data["prs"]],
+                [None for _ in data["prs"]]),
+        "lines": (["工作線", "負責", "狀態"], [[r["line"], r["owner"], r["state"]] for r in data["lines"]],
+                  [None for _ in data["lines"]]),
+    }
+
+
+def tiles(data: dict) -> list[tuple[str, object, bool]]:
+    s = data["summary"][0]
+    return [("24 小時內失敗", s["failed_24h"], s["failed_24h"] > 0), ("24 小時內完成", s["done_24h"], False),
+            ("未推送的分支", s["unpushed_branches"], False), ("開啟中的 PR", s["open_prs"], False),
+            ("STATUS 未收進", s["status_pending"], s["status_pending"] > 0),
+            ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False)]
+
+
+# ---------------------------------------------------------------- launcher
+
+LAUNCHER = """[Desktop Entry]
+Type=Application
+Name=專案看板
+Comment=jobq 排程、進度與需要處理的事項
+Exec=/usr/bin/python3 {script}
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Development;
+StartupWMClass={app}
+"""
+
+
+def launcher_paths(autostart: bool) -> list[Path]:
+    paths = [Path.home() / ".local/share/applications" / f"{APP_ID}.desktop"]
+    if (Path.home() / "Desktop").is_dir():
+        paths.append(Path.home() / "Desktop" / f"{APP_ID}.desktop")
+    if autostart:
+        paths.append(Path.home() / ".config/autostart" / f"{APP_ID}.desktop")
+    return paths
+
+
+def install(autostart: bool) -> int:
+    for path in launcher_paths(autostart):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(LAUNCHER.format(script=HERE / "app.py", app=APP_ID))
+        path.chmod(0o755)
+        print(f"wrote {path}")
+    print("「專案看板」is in the app menu" + ("; it starts at login" if autostart else ""))
+    return 0
+
+
+def uninstall() -> int:
+    for path in launcher_paths(autostart=True):
+        if path.exists():
+            path.unlink()
+            print(f"removed {path}")
+    return 0
+
+
+# ---------------------------------------------------------------- the app
+
+# Layout: a top bar (name, pages, clock), then two columns. Left: the route card and the departures list.
+# Right: what needs the owner, the day's numbers, GPU hours. Tables live on the other pages.
+C = {"bg": "#0F1216", "card": "#171B21", "raised": "#1E232B", "line": "#282E38", "text": "#EEF1F5", "sub": "#8D97A6",
+     "faint": "#5B6472", "amber": "#F6B93B", "ok": "#3DD68C", "bad": "#FF6B5E", "warn": "#F6B93B", "info": "#6CB2FF",
+     "muted": "#8D97A6"}
+C["sub"] = C["muted"] = "#A3ADBB"          # secondary text, light enough to read at a glance
+C["faint"] = "#75808F"
+SANS, MONO = '"Ubuntu", "Noto Sans CJK TC", sans-serif', '"Ubuntu Mono", "DejaVu Sans Mono", monospace'
+ZOOM = [1.0]                               # the owner's text size (Ctrl +, Ctrl -, Ctrl 0), kept between runs
+ZOOM_STEPS = (0.85, 1.0, 1.15, 1.3, 1.5, 1.75)
+
+
+def px(n: float) -> int:
+    return max(1, round(n * ZOOM[0]))
+
+
+def build_qss() -> str:
+    return f"""
+QWidget {{ background: {C['bg']}; color: {C['text']}; font-family: {SANS}; font-size: {px(16)}px; }}
+QFrame#card {{ background: {C['card']}; border-radius: 14px; }}
+QFrame#card QWidget {{ background: transparent; }}
+QLabel#caps {{ color: {C['sub']}; font-size: {px(13)}px; font-weight: 600; letter-spacing: 1px; }}
+QLabel#sub {{ color: {C['sub']}; }}
+QLabel#faint {{ color: {C['faint']}; font-size: {px(14)}px; }}
+QLabel#headline {{ font-size: {px(18)}px; }}
+QLabel#brand {{ font-size: {px(17)}px; font-weight: 700; letter-spacing: 2px; }}
+QLabel#clock {{ font-family: {MONO}; font-size: {px(26)}px; font-weight: 700; }}
+QLabel#jobname {{ font-size: {px(30)}px; font-weight: 700; }}
+QLabel#time {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; }}
+QLabel#eta {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; color: {C['amber']}; }}
+QLabel#num {{ font-family: {MONO}; font-size: {px(30)}px; font-weight: 700; }}
+QPushButton#tab {{ background: transparent; color: {C['sub']}; border: none; border-radius: 9px; padding: 7px 16px; font-weight: 600; font-size: {px(16)}px; }}
+QPushButton#tab:hover {{ color: {C['text']}; }}
+QPushButton#tab:checked {{ background: {C['raised']}; color: {C['text']}; }}
+QToolButton#more {{ background: transparent; color: {C['sub']}; border: none; font-size: {px(22)}px; padding: 2px 8px; border-radius: 8px; }}
+QToolButton#more:hover {{ background: {C['raised']}; color: {C['text']}; }}
+QToolButton#more::menu-indicator {{ image: none; }}
+QMenu {{ background: {C['raised']}; border: 1px solid {C['line']}; border-radius: 8px; padding: 6px; }}
+QMenu::item {{ padding: 6px 18px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {C['line']}; }}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {C['line']}; border-radius: 3px; min-height: 28px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: {C['line']}; border-radius: 3px; min-width: 28px; }}
+QTableWidget {{ background: transparent; border: none; gridline-color: transparent; selection-background-color: {C['raised']};
+               selection-color: {C['text']}; alternate-background-color: transparent; }}
+QTableWidget::item {{ padding: 9px 10px; border-bottom: 1px solid {C['line']}; }}
+QHeaderView::section {{ background: transparent; color: {C['sub']}; border: none; border-bottom: 1px solid {C['line']};
+                       padding: 8px 10px; font-size: {px(13)}px; font-weight: 600; }}
+QTableCornerButton::section {{ background: transparent; border: none; }}
+QToolTip {{ background: {C['raised']}; color: {C['text']}; border: 1px solid {C['line']}; padding: 8px; font-size: {px(14)}px; }}
+"""
+
+
+def run_app(a) -> int:
+    from PyQt5 import QtCore, QtGui, QtWidgets
+    Qt = QtCore.Qt
+
+    class Fetcher(QtCore.QObject):
+        fetched = QtCore.pyqtSignal(dict)
+        failed = QtCore.pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.slow, self.slow_at = None, 0.0
+
+        @QtCore.pyqtSlot()
+        def fetch(self):
+            now = time.time()
+            try:
+                slow = self.slow if now - self.slow_at < SLOW_SECONDS else None
+                data = sn.snapshot(a.repo, a.jobq_dir, a.mount, now, slow=slow)
+                if slow is None:
+                    self.slow, self.slow_at = {"prs": data["prs"], "branches": data["branches"]}, now
+                data["_ts"] = now
+                self.fetched.emit(data)
+            except Exception as exc:  # noqa: BLE001  the window stays up and says so
+                self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+    app = QtWidgets.QApplication(sys.argv[:1])
+    app.setApplicationName(APP_ID)
+    app.setApplicationDisplayName("專案看板")
+    app.setDesktopFileName(APP_ID)
+    app.setQuitOnLastWindowClosed(False)
+    settings = QtCore.QSettings("lab", APP_ID)
+    if not a.snapshot_png:
+        ZOOM[0] = settings.value("zoom", 1.0, type=float)
+    app.setStyleSheet(build_qss())
+    lock = QtCore.QLockFile(str(Path(QtCore.QDir.tempPath()) / f"{APP_ID}-{os.getuid()}.lock"))
+    if not a.snapshot_png and not lock.tryLock(100):
+        print("專案看板 is already running")
+        return 0
+
+    def log_url(job_id):
+        return QtCore.QUrl.fromLocalFile(str(a.jobq_dir / "logs" / f"{job_id}.log")).toString()
+
+    def text(value="", name=None, wrap=False, align=None):
+        w = QtWidgets.QLabel(str(value))
+        if name:
+            w.setObjectName(name)
+        w.setWordWrap(wrap)
+        if align:
+            w.setAlignment(align)
+        return w
+
+    def card(*, margins=(22, 18, 22, 18), spacing=10):
+        frame = QtWidgets.QFrame()
+        frame.setObjectName("card")
+        box = QtWidgets.QVBoxLayout(frame)
+        box.setContentsMargins(*margins)
+        box.setSpacing(spacing)
+        return frame, box
+
+    def clear(layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+            elif item.layout():
+                clear(item.layout())
+
+    class Pill(QtWidgets.QLabel):
+        """A status word on a tinted ground."""
+        def set(self, word, tone):
+            color = QtGui.QColor(C[tone])
+            self.setText(word)
+            self.setStyleSheet(f"color: {C[tone]}; background: rgba({color.red()},{color.green()},{color.blue()},38); "
+                               f"border-radius: {px(12)}px; padding: {px(4)}px {px(14)}px; font-size: {px(14)}px; font-weight: 700;")
+
+    class Route(QtWidgets.QWidget):
+        """Start dot, end dot, and a marker as far along the line as the job is."""
+        def __init__(self):
+            super().__init__()
+            self.fraction, self.tone = None, "amber"
+            self.setMinimumSize(160, 40)
+            self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+        def set(self, fraction, tone):
+            self.fraction, self.tone = fraction, tone
+            self.update()
+
+        def paintEvent(self, _event):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            y, x0, x1 = self.height() / 2, 10.0, self.width() - 10.0
+            track = QtGui.QPen(QtGui.QColor(C["line"]), 3, Qt.SolidLine if self.fraction is not None else Qt.DashLine, Qt.RoundCap)
+            p.setPen(track)
+            p.drawLine(QtCore.QPointF(x0, y), QtCore.QPointF(x1, y))
+            color = QtGui.QColor(C[self.tone])
+            if self.fraction is not None:
+                x = x0 + (x1 - x0) * self.fraction
+                p.setPen(QtGui.QPen(color, 3, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(QtCore.QPointF(x0, y), QtCore.QPointF(x, y))
+                halo = QtGui.QColor(color)
+                halo.setAlpha(60)
+                p.setPen(Qt.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(QtCore.QPointF(x, y), 11, 11)
+                p.setBrush(color)
+                p.drawEllipse(QtCore.QPointF(x, y), 6, 6)
+            p.setPen(Qt.NoPen)
+            p.setBrush(color if self.fraction is not None else QtGui.QColor(C["faint"]))
+            p.drawEllipse(QtCore.QPointF(x0, y), 4.5, 4.5)
+            p.setBrush(QtGui.QColor(C["bg"]))
+            p.setPen(QtGui.QPen(QtGui.QColor(C["faint"] if self.fraction != 1.0 else C[self.tone]), 2))
+            p.drawEllipse(QtCore.QPointF(x1, y), 4.5, 4.5)
+            p.end()
+
+    class Hero(QtWidgets.QFrame):
+        def __init__(self):
+            super().__init__()
+            self.setObjectName("card")
+            box = QtWidgets.QVBoxLayout(self)
+            box.setContentsMargins(26, 22, 26, 22)
+            box.setSpacing(6)
+            head = QtWidgets.QHBoxLayout()
+            self.kicker, self.pill = text(name="caps"), Pill()
+            head.addWidget(self.kicker)
+            head.addStretch(1)
+            head.addWidget(self.pill)
+            self.name = text(name="jobname", wrap=True)
+            self.start, self.end = text(name="time"), text(name="eta", align=Qt.AlignRight)
+            self.route = Route()
+            times = QtWidgets.QHBoxLayout()
+            times.setSpacing(18)
+            times.addWidget(self.start)
+            times.addWidget(self.route, 1)
+            times.addWidget(self.end)
+            caps = QtWidgets.QHBoxLayout()
+            self.start_cap, self.end_cap = text("開始", "faint"), text("預計結束", "faint", align=Qt.AlignRight)
+            caps.addWidget(self.start_cap)
+            caps.addStretch(1)
+            caps.addWidget(self.end_cap)
+            facts = QtWidgets.QHBoxLayout()
+            facts.setSpacing(28)
+            self.elapsed, self.remaining, self.basis = text(name="sub"), text(name="sub"), text(name="faint")
+            self.log = text(name="faint")
+            self.log.setTextFormat(Qt.RichText)
+            self.log.setOpenExternalLinks(True)
+            self.log.setToolTip("用預設的文字檢視器開啟這個工作的 log")
+            for w in (self.elapsed, self.remaining, self.basis):
+                facts.addWidget(w)
+            facts.addStretch(1)
+            facts.addWidget(self.log)
+            self.last = text(name="sub", wrap=True)
+            box.addLayout(head)
+            box.addWidget(self.name)
+            box.addSpacing(10)
+            box.addLayout(times)
+            box.addLayout(caps)
+            box.addSpacing(8)
+            box.addLayout(facts)
+            box.addWidget(self.last)
+
+        def show_data(self, data, now):
+            v = now_view(data, now)
+            word, tone = STATUS_WORD[v["status"]]
+            self.pill.set(word, tone)
+            self.kicker.setText(f"現在在跑　#{v['id']}" if v["running"] else "現在")
+            self.name.setText(v["name"])
+            for w in (self.start, self.end, self.route, self.start_cap, self.end_cap, self.elapsed, self.remaining, self.basis, self.log):
+                w.setVisible(v["running"])
+            self.last.setVisible(not v["running"])
+            if not v["running"]:
+                self.last.setText(last_done(data))
+                return
+            self.log.setText(f'<a href="{log_url(v["id"])}" style="color:{C["sub"]}">看 log</a>')
+            self.start.setText(v["start"] or "--:--")
+            self.end.setText(v["end"] or "--:--")
+            late = v["status"] == "late"
+            self.end.setStyleSheet(f"color: {C['bad'] if late else C['amber'] if v['status'] == 'on_time' else C['faint']}")
+            self.end_cap.setText("原本預計結束" if late else "預計結束" if v["end"] else "沒有估計")
+            self.route.set(v["fraction"], "bad" if late else "amber")
+            progress = f"　進度 {v['progress'][0]}/{v['progress'][1]}" if v["progress"] else ""
+            self.elapsed.setText(v["elapsed"] + progress)
+            self.remaining.setText(v["remaining"])
+            self.remaining.setStyleSheet(f"color: {C['bad']}" if late else "")
+            self.basis.setText(v["basis"])
+
+    class Departures(QtWidgets.QWidget):
+        """The waiting jobs as a departures list, painted: time, a connector, the name, how long it takes."""
+        opened = QtCore.pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.rows = []
+            self.ROW = px(62)
+
+        def show_rows(self, rows):
+            self.rows = rows
+            self.ROW = px(62)
+            self.setMinimumHeight(max(self.ROW, len(rows) * self.ROW))
+            self.update()
+
+        def row_at(self, pos):
+            i = int(pos.y() // self.ROW)
+            return self.rows[i] if 0 <= i < len(self.rows) else None
+
+        def event(self, e):
+            if e.type() == QtCore.QEvent.ToolTip:
+                row = self.row_at(e.pos())
+                QtWidgets.QToolTip.showText(e.globalPos(), row["tip"] if row else "", self)
+                return True
+            return super().event(e)
+
+        def mouseDoubleClickEvent(self, e):
+            row = self.row_at(e.pos())
+            if row:
+                self.opened.emit(row["id"])
+
+        def paintEvent(self, _event):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            mono = QtGui.QFont("Ubuntu Mono")
+            mono.setBold(True)
+            mono.setPixelSize(px(22))
+            name_font = QtGui.QFont(self.font())
+            name_font.setPixelSize(px(17))
+            small = QtGui.QFont(self.font())
+            small.setPixelSize(px(14))
+            w, tx, cx, nx = self.width(), px(78), px(100), px(124)   # time column width, connector x, name x
+            if not self.rows:
+                p.setPen(QtGui.QColor(C["sub"]))
+                p.drawText(QtCore.QRectF(0, 0, w, self.ROW), Qt.AlignVCenter | Qt.AlignLeft, "沒有排隊中的工作。")
+            for i, r in enumerate(self.rows):
+                top, mid = i * self.ROW, i * self.ROW + self.ROW / 2
+                p.setFont(mono)
+                p.setPen(QtGui.QColor(C["amber"] if r["time"] else C["faint"]))
+                p.drawText(QtCore.QRectF(0, top, tx, self.ROW), Qt.AlignVCenter | Qt.AlignLeft, r["time"] or "--:--")
+                p.setPen(QtGui.QPen(QtGui.QColor(C["line"]), 2))
+                if i > 0:
+                    p.drawLine(QtCore.QPointF(cx, top), QtCore.QPointF(cx, mid - 8))
+                if i < len(self.rows) - 1:
+                    p.drawLine(QtCore.QPointF(cx, mid + 8), QtCore.QPointF(cx, top + self.ROW))
+                p.setBrush(QtGui.QColor(C["bg"]))
+                p.setPen(QtGui.QPen(QtGui.QColor(C["bad"] if r["blocked"] else C["faint"]), 2))
+                p.drawEllipse(QtCore.QPointF(cx, mid), 5, 5)
+                p.setFont(small)
+                p.setPen(QtGui.QColor(C["sub"]))
+                length = r["length"] or "—"
+                lw = p.fontMetrics().horizontalAdvance(length) + 4
+                p.drawText(QtCore.QRectF(w - lw - 4, top, lw, self.ROW), Qt.AlignVCenter | Qt.AlignRight, length)
+                room = w - nx - lw - 16
+                half = self.ROW / 2
+                p.setFont(name_font)
+                p.setPen(QtGui.QColor(C["text"]))
+                p.drawText(QtCore.QRectF(nx, top + px(6), room, half - px(4)), Qt.AlignBottom | Qt.AlignLeft,
+                           p.fontMetrics().elidedText(r["name"], Qt.ElideMiddle, int(room)))
+                p.setFont(small)
+                p.setPen(QtGui.QColor(C["bad"] if r["blocked"] else C["faint"]))
+                p.drawText(QtCore.QRectF(nx, top + half + px(2), room, half - px(8)), Qt.AlignTop | Qt.AlignLeft, f"#{r['id']}　{r['note']}")
+            p.end()
+
+    class Bars(QtWidgets.QWidget):
+        """Hours the heavy lane was busy on each of the last days; today in the accent colour."""
+        def __init__(self):
+            super().__init__()
+            self.rows = []
+            self.setMinimumHeight(72)
+
+        def show_rows(self, rows):
+            self.rows = rows
+            self.setToolTip("每一條是一天，最右邊是今天。\n" + "\n".join(
+                f"{r['day'][5:]}：忙了 {r['heavy_hours']} 小時，跑完 {r['jobs']} 個" + (f"，失敗 {r['failed']} 個" if r["failed"] else "") for r in rows))
+            self.update()
+
+        def paintEvent(self, _event):
+            if not self.rows:
+                return
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            w, h = self.width(), self.height()
+            step = w / len(self.rows)
+            for i, r in enumerate(self.rows):
+                hours = min(24.0, float(r["heavy_hours"] or 0))
+                bar = max(3.0, (h - 4) * hours / 24)
+                p.setBrush(QtGui.QColor(C["amber"] if i == len(self.rows) - 1 else "#39414E"))
+                p.drawRoundedRect(QtCore.QRectF(i * step + step * 0.18, h - bar, step * 0.64, bar), 3, 3)
+            p.end()
+
+    class Table(QtWidgets.QTableWidget):
+        def __init__(self, stretch_column=1):
+            super().__init__()
+            self.stretch_column = stretch_column
+            self.setEditTriggers(self.NoEditTriggers)
+            self.setSelectionBehavior(self.SelectRows)
+            self.setShowGrid(False)
+            self.verticalHeader().setVisible(False)
+            self.setSortingEnabled(True)
+            self.setWordWrap(True)
+            self.setFocusPolicy(Qt.NoFocus)
+
+        def show_rows(self, headers, rows, row_tones):
+            self.setSortingEnabled(False)
+            self.setColumnCount(len(headers))
+            self.setHorizontalHeaderLabels(headers)
+            self.setRowCount(len(rows))
+            for i, (row, tone) in enumerate(zip(rows, row_tones)):
+                for j, value in enumerate(row):
+                    item = QtWidgets.QTableWidgetItem()
+                    item.setData(Qt.DisplayRole, "" if value is None else value)       # numbers sort as numbers
+                    if isinstance(value, (int, float)):
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if tone and headers[j] in ("狀態", "提醒"):
+                        item.setForeground(QtGui.QBrush(QtGui.QColor(C[tone])))
+                    self.setItem(i, j, item)
+            header = self.horizontalHeader()
+            header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+            header.setSectionResizeMode(min(self.stretch_column, len(headers) - 1), QtWidgets.QHeaderView.Stretch)
+            self.resizeRowsToContents()
+            self.setSortingEnabled(True)
+
+    class SmallBar(QtWidgets.QWidget):
+        """One always-on-top line; drag it anywhere, double-click for the full window."""
+        opened = QtCore.pyqtSignal()
+
+        def __init__(self):
+            super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+            self.setAttribute(Qt.WA_TranslucentBackground)
+            self.dot, self.name, self.eta, self.left = text("●"), text(), text(), text(name="sub")
+            self.name.setStyleSheet("font-weight: 700; background: transparent;")
+            self.eta.setStyleSheet(f"font-family: {MONO}; font-size: {px(20)}px; font-weight: 700; color: {C['amber']}; background: transparent;")
+            box = QtWidgets.QHBoxLayout(self)
+            box.setContentsMargins(16, 8, 18, 8)
+            box.setSpacing(12)
+            for w in (self.dot, self.name, self.eta, self.left):
+                w.setAttribute(Qt.WA_TransparentForMouseEvents)
+                box.addWidget(w)
+            self.left.setStyleSheet(f"color: {C['sub']}; background: transparent;")
+            self.setToolTip("拖曳可移動；點兩下回到完整看板")
+            self.drag = None
+
+        def show_data(self, data, now):
+            v = now_view(data, now)
+            tone = {"on_time": "ok", "late": "bad"}.get(v["status"], "faint")
+            self.dot.setStyleSheet(f"color: {C[tone]}; background: transparent;")
+            self.name.setText(v["name"])
+            self.eta.setText(v["end"] if v["running"] else "")
+            self.eta.setVisible(bool(v["running"] and v["end"]))
+            self.left.setText(v["remaining"] or v["elapsed"])
+            self.left.setVisible(bool(v["running"]))
+            self.adjustSize()
+
+        def paintEvent(self, _event):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            p.setPen(QtGui.QPen(QtGui.QColor(C["line"]), 1))
+            p.setBrush(QtGui.QColor(C["card"]))
+            p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self.height() / 2, self.height() / 2)
+            p.end()
+
+        def mousePressEvent(self, e):
+            self.drag = e.globalPos() - self.frameGeometry().topLeft()
+
+        def mouseMoveEvent(self, e):
+            if self.drag is not None:
+                self.move(e.globalPos() - self.drag)
+
+        def mouseReleaseEvent(self, _e):
+            self.drag = None
+
+        def mouseDoubleClickEvent(self, _e):
+            self.opened.emit()
+
+    class Window(QtWidgets.QWidget):
+        request = QtCore.pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("專案看板")
+            self.data = None
+            self.settings = settings
+            self.keep_in_tray = self.settings.value("keep_in_tray", False, type=bool)
+            root = QtWidgets.QVBoxLayout(self)
+            root.setContentsMargins(22, 16, 22, 20)
+            root.setSpacing(16)
+            root.addLayout(self.top_bar())
+            self.pages = QtWidgets.QStackedWidget()
+            root.addWidget(self.pages, 1)
+            self.pages.addWidget(self.overview())
+            self.tables = {"schedule": Table(), "jobs": Table(), "branches": Table(0), "prs": Table(1), "lines": Table(2)}
+            for keys in (("schedule", "jobs"), ("branches", "prs"), ("lines",)):
+                self.pages.addWidget(self.detail_page(keys))
+            self.small = SmallBar()
+            self.small.opened.connect(self.show_full)
+            self.build_tray()
+            keys = [("Ctrl+M", self.show_small), ("F5", self.request.emit), ("Ctrl+Q", self.quit),
+                    ("Ctrl+=", lambda: self.zoom(+1)), ("Ctrl++", lambda: self.zoom(+1)), ("Ctrl+-", lambda: self.zoom(-1)),
+                    ("Ctrl+0", lambda: self.zoom(0))]
+            keys += [(f"Ctrl+{i + 1}", lambda i=i: self.go(i)) for i in range(4)]
+            for key, slot in keys:
+                QtWidgets.QShortcut(QtGui.QKeySequence(key), self, slot)
+            self.resize(1440, 940)
+            if not a.snapshot_png:
+                self.go(self.settings.value("page", 0, type=int))
+                if self.settings.value("geometry"):
+                    self.restoreGeometry(self.settings.value("geometry"))
+                if self.settings.value("small_pos"):
+                    self.small.move(self.settings.value("small_pos"))
+
+        # ---- structure
+        def top_bar(self):
+            bar = QtWidgets.QHBoxLayout()
+            bar.setSpacing(6)
+            bar.addWidget(text("專案看板", "brand"))
+            bar.addSpacing(18)
+            self.tabs = QtWidgets.QButtonGroup(self)
+            for i, name in enumerate(("總覽", "工作", "分支與 PR", "工作線")):
+                b = QtWidgets.QPushButton(name)
+                b.setObjectName("tab")
+                b.setCheckable(True)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setChecked(i == 0)
+                self.tabs.addButton(b, i)
+                bar.addWidget(b)
+            self.tabs.idClicked.connect(self.go)
+            bar.addStretch(1)
+            self.fresh = text(name="faint")
+            self.clock = text(name="clock")
+            more = QtWidgets.QToolButton()
+            more.setObjectName("more")
+            more.setText("⋯")
+            more.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+            menu = QtWidgets.QMenu(more)
+            menu.addAction("放大文字　Ctrl +", lambda: self.zoom(+1))
+            menu.addAction("縮小文字　Ctrl −", lambda: self.zoom(-1))
+            menu.addAction("文字大小復原　Ctrl 0", lambda: self.zoom(0))
+            menu.addSeparator()
+            menu.addAction("小型置頂模式　Ctrl+M", self.show_small)
+            menu.addAction("立即更新　F5", self.request.emit)
+            keep = menu.addAction("關閉視窗時留在系統列")
+            keep.setCheckable(True)
+            keep.setChecked(self.keep_in_tray)
+            keep.toggled.connect(self.set_keep)
+            menu.addSeparator()
+            menu.addAction("結束　Ctrl+Q", self.quit)
+            more.setMenu(menu)
+            for w in (self.fresh, self.clock, more):
+                bar.addSpacing(10)
+                bar.addWidget(w)
+            return bar
+
+        def overview(self):
+            page = QtWidgets.QWidget()
+            rows = QtWidgets.QVBoxLayout(page)
+            rows.setContentsMargins(0, 0, 0, 0)
+            rows.setSpacing(16)
+            self.headline = text(name="headline", wrap=True)
+            rows.addWidget(self.headline)
+            cols = QtWidgets.QHBoxLayout()
+            cols.setSpacing(16)
+            rows.addLayout(cols, 1)
+            left = QtWidgets.QVBoxLayout()
+            left.setSpacing(16)
+            self.hero = Hero()
+            left.addWidget(self.hero)
+            frame, box = card()
+            head = QtWidgets.QHBoxLayout()
+            head.addWidget(text("接下來", "caps"))
+            head.addStretch(1)
+            self.queue_note = text(name="faint")
+            head.addWidget(self.queue_note)
+            box.addLayout(head)
+            self.departures = Departures()
+            self.departures.opened.connect(lambda job_id: QtGui.QDesktopServices.openUrl(QtCore.QUrl(log_url(job_id))))
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(self.departures)
+            box.addWidget(scroll, 1)
+            left.addWidget(frame, 1)
+            cols.addLayout(left, 5)
+
+            right = QtWidgets.QVBoxLayout()
+            right.setSpacing(16)
+            frame, box = card()
+            box.addWidget(text("需要你處理", "caps"))
+            self.chips = QtWidgets.QHBoxLayout()
+            self.chips.setSpacing(8)
+            box.addLayout(self.chips)
+            holder = QtWidgets.QWidget()
+            self.needs = QtWidgets.QVBoxLayout(holder)
+            self.needs.setContentsMargins(0, 4, 6, 0)
+            self.needs.setSpacing(10)
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(holder)
+            box.addWidget(scroll, 1)
+            right.addWidget(frame, 1)
+            frame, box = card()
+            box.addWidget(text("今天", "caps"))
+            self.stats = QtWidgets.QGridLayout()
+            self.stats.setHorizontalSpacing(18)
+            self.stats.setVerticalSpacing(12)
+            box.addLayout(self.stats)
+            right.addWidget(frame)
+            frame, box = card()
+            head = QtWidgets.QHBoxLayout()
+            head.addWidget(text("GPU 跑道　每天忙碌時數", "caps"))
+            head.addStretch(1)
+            self.bars_note = text(name="faint")
+            head.addWidget(self.bars_note)
+            box.addLayout(head)
+            self.bars = Bars()
+            box.addWidget(self.bars)
+            right.addWidget(frame)
+            cols.addLayout(right, 4)
+            return page
+
+        def detail_page(self, keys):
+            titles = {"schedule": "排程", "jobs": "最近 40 個工作", "branches": "還沒進 main 的分支", "prs": "開啟中的 PR",
+                      "lines": "各工作線（取自 STATUS）"}
+            page = QtWidgets.QWidget()
+            cols = QtWidgets.QHBoxLayout(page)
+            cols.setContentsMargins(0, 0, 0, 0)
+            cols.setSpacing(16)
+            for key in keys:
+                frame, box = card()
+                box.addWidget(text(titles[key], "caps"))
+                box.addWidget(self.tables[key], 1)
+                cols.addWidget(frame, 1)
+            return page
+
+        def build_tray(self):
+            self.tray = QtWidgets.QSystemTrayIcon(self.icon("idle"), self)
+            menu = QtWidgets.QMenu()
+            menu.addAction("顯示看板", self.show_full)
+            menu.addAction("小型置頂模式", self.show_small)
+            menu.addAction("立即更新", self.request.emit)
+            menu.addSeparator()
+            menu.addAction("結束", self.quit)
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(lambda why: self.show_full() if why == QtWidgets.QSystemTrayIcon.Trigger else None)
+            self.setWindowIcon(self.icon("idle"))
+            if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable() and not a.snapshot_png:
+                self.tray.show()
+
+        def icon(self, kind):
+            """A dot: grey when idle, amber while a job runs, red when a job failed in the last day."""
+            pix = QtGui.QPixmap(64, 64)
+            pix.fill(Qt.transparent)
+            p = QtGui.QPainter(pix)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            p.setBrush(QtGui.QColor({"idle": C["sub"], "running": C["amber"], "failed": C["bad"]}[kind]))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(8, 8, 48, 48)
+            p.end()
+            return QtGui.QIcon(pix)
+
+        # ---- behaviour
+        def go(self, index):
+            index = max(0, min(self.pages.count() - 1, index))
+            self.pages.setCurrentIndex(index)
+            self.tabs.button(index).setChecked(True)
+            self.settings.setValue("page", index)
+
+        def zoom(self, step):
+            """Text size up, down, or back to normal; everything on the board follows, and it is remembered."""
+            near = min(range(len(ZOOM_STEPS)), key=lambda i: abs(ZOOM_STEPS[i] - ZOOM[0]))
+            ZOOM[0] = 1.0 if step == 0 else ZOOM_STEPS[max(0, min(len(ZOOM_STEPS) - 1, near + step))]
+            self.settings.setValue("zoom", ZOOM[0])
+            QtWidgets.QApplication.instance().setStyleSheet(build_qss())
+            if self.data:
+                self.on_data(self.data)
+
+        def set_keep(self, on):
+            self.keep_in_tray = on
+            self.settings.setValue("keep_in_tray", on)
+
+        def show_full(self):
+            self.small.hide()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+        def show_small(self):
+            self.hide()
+            self.small.show()
+
+        def save(self):
+            self.settings.setValue("geometry", self.saveGeometry())
+            self.settings.setValue("small_pos", self.small.pos())
+
+        def quit(self):
+            self.save()
+            self.tray.hide()
+            self.small.hide()
+            QtWidgets.QApplication.quit()
+
+        def closeEvent(self, event):
+            """Closing the window ends the app, unless the owner chose to keep it in the tray."""
+            if self.keep_in_tray and self.tray.isVisible():
+                self.save()
+                self.hide()
+                event.ignore()
+            else:
+                event.accept()
+                self.quit()
+
+        # ---- data
+        def on_data(self, data):
+            self.data = data
+            now = time.time()
+            self.headline.setText(headline(data, now))
+            self.hero.show_data(data, now)
+            rows = departures(data)
+            self.departures.show_rows(rows)
+            self.queue_note.setText(queue_line(data, now))
+            clear(self.chips)
+            for word, n, tone in attention_counts(data):
+                pill = Pill()
+                pill.set(f"{word} {n}", tone)
+                self.chips.addWidget(pill)
+            self.chips.addStretch(1)
+            clear(self.needs)
+            for r in data["attention"]:
+                kind, tone = KIND.get(r["kind"], (r["kind"], "muted"))
+                what = html.escape(str(r["what"]))
+                if str(r.get("url") or "").startswith("https://github.com/"):
+                    what = f'<a href="{html.escape(r["url"])}" style="color:{C["text"]}">{what}</a>'
+                    kind += "：點一下在瀏覽器開啟"
+                elif r["kind"] == "failed_job" and str(r["what"]).split()[1:2]:
+                    what = f'<a href="{log_url(str(r["what"]).split()[1])}" style="color:{C["text"]}">{what}</a>'
+                    kind += "：點一下開啟它的 log"
+                detail = f'　<span style="color:{C["faint"]}">{html.escape(str(r["detail"]))}</span>' if r["detail"] else ""
+                row = text(f'<span style="color:{C[tone]}">●</span>　{what}{detail}', wrap=True)
+                row.setTextFormat(Qt.RichText)
+                row.setOpenExternalLinks(True)
+                row.setToolTip(kind)
+                self.needs.addWidget(row)
+            if not data["attention"]:
+                self.needs.addWidget(text("目前沒有需要你處理的事項。", "sub"))
+            self.needs.addStretch(1)
+            clear(self.stats)
+            for i, (name, value, bad) in enumerate(tiles(data)):
+                cell = QtWidgets.QVBoxLayout()
+                cell.setSpacing(0)
+                number = text("—" if value is None else value, "num")
+                number.setToolTip({"STATUS 未收進": "有結果已經 commit，但 STATUS 頁還沒寫進去的 commit 數",
+                                   "未推送的分支": "超過一天還沒推上 GitHub 的分支數",
+                                   "DATA 用量 %": "DATA 磁碟已使用的比例；85 % 以上會變紅",
+                                   "GPU 可用 G": "現在 GPU 還空著的記憶體；訓練大約需要 14 G"}.get(name, name))
+                if bad:
+                    number.setStyleSheet(f"color: {C['bad']}")
+                cell.addWidget(number)
+                cell.addWidget(text(name, "faint"))
+                self.stats.addLayout(cell, i // 4, i % 4)
+            usage = data["usage"]
+            self.bars.show_rows(usage)
+            if usage:
+                mean = sum(float(r["heavy_hours"] or 0) for r in usage) / len(usage)
+                self.bars_note.setText(f"今天 {usage[-1]['heavy_hours']} 小時　{len(usage)} 天平均 {mean:.1f} 小時")
+            for key, (headers, table_rows, row_tones) in tables(data).items():
+                self.tables[key].show_rows(headers, table_rows, row_tones)
+            s = data["summary"][0]
+            kind = "running" if s["running"] else ("failed" if s["failed_24h"] else "idle")
+            self.tray.setIcon(self.icon(kind))
+            self.setWindowIcon(self.icon(kind))
+            self.tick()
+
+        def on_error(self, message):
+            self.fresh.setText(f"讀取失敗：{message}")
+            self.fresh.setStyleSheet(f"color: {C['bad']}")
+
+        def tick(self):
+            self.clock.setText(time.strftime("%H:%M"))
+            if not self.data:
+                return
+            now = time.time()
+            age = int(now - self.data["_ts"])
+            stale = age > STALE_SECONDS
+            self.fresh.setText("資料沒有在更新" if stale else "剛剛更新" if age < 10 else f"{age} 秒前更新")
+            self.fresh.setStyleSheet(f"color: {C['bad'] if stale else C['faint']}")
+            self.hero.show_data(self.data, now)
+            self.small.show_data(self.data, now)
+            self.tray.setToolTip("專案看板\n" + headline(self.data, now))
+
+    window = Window()
+    thread = QtCore.QThread()
+    fetcher = Fetcher()
+    fetcher.moveToThread(thread)
+    window.request.connect(fetcher.fetch)
+    fetcher.fetched.connect(window.on_data)
+    fetcher.failed.connect(window.on_error)
+    thread.start()
+
+    if a.snapshot_png:                      # draw once without a display, for a check of the layout
+        fetcher.fetch()
+        window.show()
+        app.processEvents()
+        window.grab().save(a.snapshot_png)
+        window.small.show()
+        app.processEvents()
+        window.small.grab().save(a.snapshot_png.replace(".png", "-small.png"))
+        thread.quit()
+        thread.wait()
+        return 0
+
+    signal.signal(signal.SIGINT, lambda *_: window.quit())      # Ctrl+C in the terminal ends it too
+    refresh = QtCore.QTimer()
+    refresh.timeout.connect(window.request.emit)
+    refresh.start(REFRESH_SECONDS * 1000)
+    second = QtCore.QTimer()
+    second.timeout.connect(window.tick)                          # also lets Python see the signal
+    second.start(1000)
+    window.request.emit()
+    window.show_small() if a.small else window.show()
+    code = app.exec_()
+    thread.quit()
+    thread.wait()
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--repo", type=Path, default=HERE.parents[1], help="checkout to read STATUS and branches from")
+    ap.add_argument("--jobq-dir", type=Path, default=Path(os.environ.get("JOBQ_DIR", "/media/you/DATA/jobq")))
+    ap.add_argument("--mount", default="/media/you/DATA")
+    ap.add_argument("--small", action="store_true", help="start as the small always-on-top bar")
+    ap.add_argument("--install", action="store_true")
+    ap.add_argument("--autostart", action="store_true", help="with --install: also start at login")
+    ap.add_argument("--uninstall", action="store_true")
+    ap.add_argument("--snapshot-png", help="draw the window once into this PNG and exit (QT_QPA_PLATFORM=offscreen)")
+    a = ap.parse_args(argv)
+    if a.uninstall:
+        return uninstall()
+    if a.install:
+        return install(a.autostart)
+    a.repo = a.repo.resolve()
+    return run_app(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

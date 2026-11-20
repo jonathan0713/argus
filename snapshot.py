@@ -105,6 +105,8 @@ def usage_rows(jobs: list[dict], now: float, days: int = USAGE_DAYS) -> list[dic
 # ---------------------------------------------------------------- git and GitHub
 
 def pr_rows(root: Path, now: float) -> list[dict]:
+    if os.environ.get("BOARD_OFFLINE"):          # tests, and a machine without a network
+        return []
     raw = run("gh", "pr", "list", "--state", "open", "--limit", "50", "--json",
               "number,title,headRefName,createdAt,isDraft,url", cwd=root)
     try:
@@ -196,10 +198,12 @@ def attention_rows(jobs: list[dict], prs: list[dict], branches: list[dict], deci
     return rows
 
 
-def snapshot(root: Path, qdir: Path, mount: str, now: float) -> dict:
+def snapshot(root: Path, qdir: Path, mount: str, now: float, slow: dict | None = None) -> dict:
+    """`slow` carries the branch and PR rows of an earlier snapshot, for a caller that refreshes every minute and
+    asks git and GitHub less often."""
     jobs = load_jobs(qdir)
-    prs = pr_rows(root, now)
-    branches = branch_table(root, prs)
+    prs = slow["prs"] if slow else pr_rows(root, now)
+    branches = slow["branches"] if slow else branch_table(root, prs)
     zh = root / STATUS_ZH
     text = zh.read_text(encoding="utf-8") if zh.exists() else ""
     decisions = status_decisions(text)

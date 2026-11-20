@@ -91,3 +91,106 @@ def test_schedule_rows_are_in_running_order_with_clock_times(tmp_path, monkeypat
     assert [(r["id"], r["start"][-5:], r["end"][-5:]) for r in rows] == [
         ("1", "11:50", "12:20"), ("2", "12:20", "12:35"), ("3", "12:35", "")]
     assert rows[0]["basis"] == "declared" and rows[2]["basis"] == "unknown" and rows[2]["minutes"] is None
+
+
+SNAP = {
+    "summary": [{"queued": 1, "queue_ends": "2026-11-21 02:20", "no_estimate": 0, "running": 1, "failed_24h": 2, "done_24h": 9,
+                 "unpushed_branches": 1, "open_prs": 1, "status_pending": 0, "data_pct": 74, "gpu_free_gb": 2.7}],
+    "schedule": [{"id": "7", "name": "train-a", "state": "running", "lane": "heavy", "progress": "25/100",
+                  "start": "2026-11-21 01:00", "end": "2026-11-21 02:00", "minutes": 60, "basis": "progress"},
+                 {"id": "8", "name": "eval-a", "state": "queued", "lane": "heavy", "progress": "", "start": "2026-11-21 02:00",
+                  "end": "2026-11-21 02:20", "minutes": 20, "basis": "declared"}],
+    "jobs": [{"id": "6", "name": "old", "state": "failed", "started": "2026-11-20 23:00", "minutes": 3, "reason": "exit code 1"}],
+    "branches": [{"branch": "main", "last": "2026-11-20", "ahead": 0, "state": "merged, dirty", "flag": "", "pr": None},
+                 {"branch": "claude/x", "last": "2026-11-20", "ahead": 3, "state": "2 unpushed", "flag": "push", "pr": 9}],
+    "prs": [{"number": 9, "title": "A PR", "age_days": 2.5, "draft": False, "url": "https://github.com/o/r/pull/9"}],
+    "lines": [{"line": "Grasping line", "owner": "Team A", "state": "參考模型"}], "attention": [], "usage": [],
+}
+
+
+def test_app_says_what_runs_and_when_it_ends():
+    import app
+    now = ts("2026-11-21 01:30")
+    view = app.now_view(SNAP, now)
+    assert (view["title"], view["name"], view["eta"], view["elapsed"]) == ("現在在跑　#7", "train-a", "預計 02:00 結束", "已跑 30 分鐘")
+    assert view["progress"] == (25, 100) and view["basis"] == "估計依據：依目前進度（全程約 1 小時）"
+    assert app.queue_line(SNAP, now) == "預計 02:20 全部跑完"
+    assert app.bar_text(SNAP, now) == "train-a　預計 02:00 結束　已跑 30 分鐘　25/100"
+    idle = {**SNAP, "schedule": [], "summary": [{**SNAP["summary"][0], "queued": 0}]}
+    assert app.now_view(idle, now)["name"] == "佇列是空的，沒有工作在跑"
+    assert app.queue_line(idle, now) == "目前沒有正在跑或排隊中的工作。"
+    unknown = {**SNAP, "summary": [{**SNAP["summary"][0], "queue_ends": "", "no_estimate": 2}]}
+    assert app.queue_line(unknown, now) == "2 個工作沒有時間估計"
+
+
+def test_app_tables_translate_states_and_leave_main_out():
+    import app
+    t = app.tables(SNAP)
+    assert t["schedule"][1][0] == ["7", "train-a", "執行中", "25/100", "01:00", "02:00", 60, "依目前進度"]
+    assert t["schedule"][2] == ["warn", None] and t["jobs"][2] == ["bad"]
+    assert t["branches"][1] == [["claude/x", "2026-11-20", 3, "2 個未推送", "超過一天未推送", 9]]
+    assert [app.basis_text(b) for b in ("declared, overdue", "history, same name (3)", "unknown", "waits on a failed job")] == [
+        "排工作時申報（已超時）", "同類工作的歷史", "沒有估計", "前一個工作失敗，不會執行"]
+    assert ("24 小時內失敗", 2, True) in app.tiles(SNAP) and ("DATA 用量 %", 74, False) in app.tiles(SNAP)
+
+
+def test_app_draws_without_a_display(tmp_path):
+    import subprocess
+    pytest = __import__("pytest")
+    try:
+        import PyQt5  # noqa: F401
+    except ImportError:
+        pytest.skip("PyQt5 is not installed for this Python")
+    (tmp_path / "jobq/jobs").mkdir(parents=True)
+    png = tmp_path / "board.png"
+    env = {**__import__("os").environ, "QT_QPA_PLATFORM": "offscreen", "BOARD_OFFLINE": "1"}
+    res = subprocess.run([sys.executable, str(Path(__file__).parent / "app.py"), "--jobq-dir", str(tmp_path / "jobq"),
+                          "--snapshot-png", str(png)], capture_output=True, text=True, env=env, timeout=120)
+    assert res.returncode == 0, res.stderr[-600:]
+    assert png.stat().st_size > 20_000 and (tmp_path / "board-small.png").stat().st_size > 500
+
+
+def test_app_route_view_knows_on_time_late_and_unknown():
+    import app
+    now = ts("2026-11-21 01:30")
+    v = app.now_view(SNAP, now)
+    assert (v["start"], v["end"], v["status"], v["remaining"]) == ("01:00", "02:00", "on_time", "還有 30 分鐘")
+    assert v["fraction"] == 0.25                                   # the job's own progress, 25/100, not the clock
+    by_clock = {**SNAP, "schedule": [{**SNAP["schedule"][0], "progress": ""}]}
+    assert app.now_view(by_clock, now)["fraction"] == 0.5
+    late = {**SNAP, "schedule": [{**SNAP["schedule"][0], "progress": "", "end": "", "minutes": 20, "basis": "declared, overdue"}]}
+    v = app.now_view(late, now)
+    assert (v["status"], v["end"], v["remaining"], v["fraction"]) == ("late", "01:20", "比預計晚了 10 分鐘", 1.0)
+    unknown = {**SNAP, "schedule": [{**SNAP["schedule"][0], "progress": "", "end": "", "minutes": None, "basis": "unknown"}]}
+    v = app.now_view(unknown, now)
+    assert (v["status"], v["end"], v["fraction"], v["remaining"]) == ("unknown", "", None, "")
+    assert app.now_view({**SNAP, "schedule": []}, now)["status"] == "idle"
+
+
+def test_app_departures_and_attention_counts():
+    import app
+    blocked = {"id": "9", "name": "retry", "state": "queued", "lane": "heavy", "progress": "", "start": "", "end": "",
+               "minutes": None, "basis": "waits on a failed job"}
+    rows = app.departures({**SNAP, "schedule": SNAP["schedule"] + [blocked]})
+    assert [(r["time"], r["id"], r["name"], r["length"], r["note"], r["blocked"]) for r in rows] == [
+        ("02:00", "8", "eval-a", "20 分鐘", "排工作時申報", False), ("", "9", "retry", "", "前一個工作失敗，不會執行", True)]
+    assert "預計 02:00 開始，02:20 結束" in rows[0]["tip"] and "開始時間還算不出來" in rows[1]["tip"]
+    attention = [{"kind": "decision"}, {"kind": "failed_job"}, {"kind": "decision"}, {"kind": "unpushed"}]
+    assert app.attention_counts({"attention": attention}) == [("工作失敗", 1, "bad"), ("未推送", 1, "warn"), ("待你決定", 2, "info")]
+
+
+def test_app_speaks_in_plain_lengths_days_and_one_headline():
+    import app
+    assert [app.span(m) for m in (0.4, 1, 45, 60, 125, None)] == ["不到 1 分鐘", "1 分鐘", "45 分鐘", "1 小時", "2 小時 5 分", ""]
+    now = ts("2026-11-21 23:30")
+    assert [app.when(s, now) for s in ("2026-11-21 23:56", "2026-11-22 02:10", "2026-11-20 08:00", "2026-11-25 09:00", "")] == [
+        "23:56", "明天 02:10", "昨天 08:00", "11-25 09:00", ""]
+    attention = [{"kind": "failed_job"}, {"kind": "unpushed"}, {"kind": "unpushed"}, {"kind": "decision"}]
+    busy = {**SNAP, "attention": attention, "summary": [{**SNAP["summary"][0], "queue_ends": "2026-11-22 02:20"}]}
+    assert app.headline(busy, now) == ("現在有 1 個工作在跑，後面排了 1 個，預計 明天 02:20 全部跑完。"
+                                       "需要你看的：1 個工作失敗、2 個未推送。另有 1 件事等你決定。")
+    idle = {**SNAP, "attention": [], "summary": [{**SNAP["summary"][0], "running": 0, "queued": 0}]}
+    assert app.headline(idle, now) == "佇列是空的，GPU 現在可以用。沒有需要你馬上處理的事。"
+    done = {"jobs": [{"state": "failed", "started": "2026-11-21 20:00", "minutes": 3, "name": "x"},
+                     {"state": "done", "started": "2026-11-21 19:00", "minutes": 75, "name": "train-a"}]}
+    assert app.last_done(done) == "上一個完成的工作：train-a（19:00 開始，跑了 1 小時 15 分）"
