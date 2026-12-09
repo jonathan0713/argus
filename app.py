@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Workbench board: a desktop app (PyQt5) for the owner. What runs now and when it ends, what comes next, what
+"""Argus: a desktop app (PyQt5) for the owner. What runs now and when it ends, what comes next, what
 needs the owner, across the projects listed in the config (see config.example.json).
 
     /usr/bin/python3 app.py                 # run it
@@ -33,8 +33,8 @@ import snapshot as sn  # noqa: E402
 
 REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
 DONE_NOTIFY_MINUTES = 3     # a finished turn is announced only when it ran at least this long
-APP_ID = "workbench-board"
-LEGACY_ID = "lab-board"          # the launcher and settings of the board before it left the lab repo
+APP_ID = "argus"
+LEGACY_IDS = ("workbench-board", "lab-board")   # earlier names: launchers to remove, settings to carry over
 TITLE = ["工作站看板"]             # from the config's "title"
 
 STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執行中", "warn"), "queued": ("排隊中", ""),
@@ -310,10 +310,10 @@ def launcher_paths(autostart: bool) -> list[Path]:
 
 
 def legacy_launchers() -> list[Path]:
-    """The lab board's launchers, which run the copy in the lab checkout."""
-    return [p for p in (Path.home() / ".local/share/applications" / f"{LEGACY_ID}.desktop",
-                        Path.home() / "Desktop" / f"{LEGACY_ID}.desktop",
-                        Path.home() / ".config/autostart" / f"{LEGACY_ID}.desktop") if p.exists()]
+    """Launchers under the board's earlier names (the lab checkout's copy, then workbench-board)."""
+    return [p for old in LEGACY_IDS for p in (Path.home() / ".local/share/applications" / f"{old}.desktop",
+                                              Path.home() / "Desktop" / f"{old}.desktop",
+                                              Path.home() / ".config/autostart" / f"{old}.desktop") if p.exists()]
 
 
 def install(autostart: bool) -> int:
@@ -432,11 +432,14 @@ def run_app(a) -> int:
     app.setApplicationDisplayName(TITLE[0])
     app.setDesktopFileName(APP_ID)
     app.setQuitOnLastWindowClosed(False)
-    settings = QtCore.QSettings("workbench", APP_ID)
-    if not settings.allKeys():                     # first run after the move: keep the owner's size, page and place
-        old = QtCore.QSettings("lab", LEGACY_ID)
-        for key in old.allKeys():
-            settings.setValue(key, old.value(key))
+    settings = QtCore.QSettings("argus", APP_ID)
+    if not settings.allKeys():                     # first run after a rename: keep the owner's size, page and place
+        for org, old_id in (("workbench", "workbench-board"), ("lab", "lab-board")):
+            old = QtCore.QSettings(org, old_id)
+            if old.allKeys():
+                for key in old.allKeys():
+                    settings.setValue(key, old.value(key))
+                break
     if not a.snapshot_png:
         ZOOM[0] = settings.value("zoom", 1.0, type=float)
     app.setStyleSheet(build_qss())

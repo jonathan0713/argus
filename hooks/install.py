@@ -27,7 +27,9 @@ EVENTS = {                       # event -> matcher (None: the event takes no ma
 
 
 def ours(group: dict) -> bool:
-    return any(h.get("command") == COMMAND for h in group.get("hooks", []))
+    """This hook, at this path or at a path the repo had before (it moved from workbench-board to argus)."""
+    return any(str(h.get("command", "")).startswith("python3 ") and str(h.get("command", "")).endswith("/hooks/agent_event.py")
+               for h in group.get("hooks", []))
 
 
 def updated(settings: dict, remove: bool) -> dict:
@@ -66,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (a.apply or a.remove):
         print("\n(preview only; run with --apply to write it)")
         return 0
-    backup = a.settings.with_name(f"settings.json.bak-board-{time.strftime('%Y%m%d-%H%M%S')}")
+    backup = a.settings.with_name(f"settings.json.bak-argus-{time.strftime('%Y%m%d-%H%M%S')}")
     if a.settings.exists():
         shutil.copy2(a.settings, backup)
         print(f"\nbacked up to {backup}")

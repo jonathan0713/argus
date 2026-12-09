@@ -1,4 +1,7 @@
-# Workbench board (工作站看板)
+# Argus (工作站看板)
+
+Named after Argus Panoptes, the hundred-eyed watchman of Greek myth: it watches every session and job and calls
+the owner when one needs them.
 
 A desktop app (PyQt5) that shows, for this workstation: what jobq runs now and when it ends, what comes next, and
 what needs the owner, across the projects listed in the config. It only reads: no job is started, stopped or changed
@@ -12,13 +15,13 @@ from it. It came out of the lab repo (`scripts/board/`, history kept) on 2026-12
 /usr/bin/python3 app.py --uninstall
 ```
 
-`--install` also removes the old lab board's launchers (`lab-board.desktop`). On its first start the app copies the
+`--install` also removes the old lab board's launchers (`lab-board.desktop`, `workbench-board.desktop`). On its first start the app copies the
 old board's settings (text size, last page, window place). It needs the system Python (PyQt5 comes with it); no
 package is installed.
 
 ## Config
 
-`~/.config/workbench-board/config.json` (or `$WORKBENCH_BOARD_CONFIG`); `config.example.json` is the template.
+`~/.config/argus/config.json` (or `$ARGUS_CONFIG`; `~/.config/workbench-board/config.json` is still read if the new one is missing); `config.example.json` is the template.
 
 | Key | What |
 |---|---|
@@ -39,7 +42,7 @@ own. `snapshot.py --out <file>` writes the same data as JSON.
 ## Agent sessions
 
 `hooks/agent_event.py` is a Claude Code hook that writes where each session stands to
-`~/.local/state/agent-board/sessions/<id>.json` (running, needs_you, done, idle, ended). It prints nothing, so nothing
+`~/.local/state/argus/sessions/<id>.json` (running, needs_you, done, idle, ended). It prints nothing, so nothing
 reaches the model's context, always exits 0, and takes about 20 ms. `python3 hooks/install.py` shows the entries it
 would add to `~/.claude/settings.json`; `--apply` backs the file up and adds them as separate matcher groups beside the
 owner's hooks; `--remove` takes them out again.

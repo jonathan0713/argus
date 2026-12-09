@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Claude Code hook: record where each session stands, for the workbench board.
+"""Claude Code hook: record where each session stands, for Argus.
 
 Registered in ~/.claude/settings.json for SessionStart, UserPromptSubmit, PermissionRequest, Notification, Stop,
 SessionEnd, PreToolUse (AskUserQuestion, ExitPlanMode) and PostToolUse (any tool). It writes one small file per
-session under ~/.local/state/agent-board/sessions/ and nothing else: it prints nothing, so nothing reaches the
+session under ~/.local/state/argus/sessions/ and nothing else: it prints nothing, so nothing reaches the
 model's context, and it always exits 0, so it never blocks or changes a turn.
 
 States: running (a turn is under way), needs_you (a permission prompt, a question, a plan to approve), done (the turn
@@ -17,7 +17,8 @@ import sys
 import time
 from pathlib import Path
 
-STATE_DIR = Path(os.environ.get("AGENT_BOARD_STATE", Path.home() / ".local" / "state" / "agent-board"))
+STATE_DIR = Path(os.environ.get("ARGUS_STATE") or os.environ.get("AGENT_BOARD_STATE")
+                 or Path.home() / ".local" / "state" / "argus")
 ASKS = ("AskUserQuestion", "ExitPlanMode")
 
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Workbench board snapshot: one JSON file with what the owner's board shows.
+"""Argus snapshot: one JSON file with what the owner's board shows.
 
 Everything here is read from the places that already hold it: jobq's job files, git and GitHub for each project in
 the config, a project's docs/STATUS.zh-TW.md when the config says it keeps one, df and nvidia-smi. Read-only; needs
-no GPU. The config (see config.example.json) is `$WORKBENCH_BOARD_CONFIG`, else
-~/.config/workbench-board/config.json.
+no GPU. The config (see config.example.json) is `$ARGUS_CONFIG`, else
+~/.config/argus/config.json (or, from before the rename, ~/.config/workbench-board/config.json).
 
     python3 snapshot.py --out /path/snapshot.json
 """
@@ -20,8 +20,10 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-CONFIG_PATH = Path(os.environ.get("WORKBENCH_BOARD_CONFIG",
-                                  Path.home() / ".config" / "workbench-board" / "config.json"))
+_NEW_CONFIG = Path.home() / ".config" / "argus" / "config.json"
+_OLD_CONFIG = Path.home() / ".config" / "workbench-board" / "config.json"
+CONFIG_PATH = Path(os.environ.get("ARGUS_CONFIG") or os.environ.get("WORKBENCH_BOARD_CONFIG")
+                   or (_OLD_CONFIG if _OLD_CONFIG.exists() and not _NEW_CONFIG.exists() else _NEW_CONFIG))
 DEFAULTS = {"title": "工作站看板", "tools_dir": "", "jobq_dir": "/media/you/DATA/jobq",
             "mount": "/media/you/DATA", "projects": []}
 
@@ -52,7 +54,8 @@ def load_tools(tools_dir: str | Path) -> None:
     jobq, kb = _jobq, _kb
 
 
-AGENT_STATE = Path(os.environ.get("AGENT_BOARD_STATE", Path.home() / ".local" / "state" / "agent-board"))
+AGENT_STATE = Path(os.environ.get("ARGUS_STATE") or os.environ.get("AGENT_BOARD_STATE")
+                   or Path.home() / ".local" / "state" / "argus")
 TRANSCRIPTS = Path.home() / ".claude" / "projects"
 SESSION_HOURS = 24          # a session shows while it had an event this recent, or while it has jobs running or queued
 STATUS_ZH = "docs/STATUS.zh-TW.md"
@@ -321,7 +324,7 @@ def desktop_ids(root: Path = DESKTOP_SESSIONS) -> dict[str, str]:
 
 
 def open_url(desktop_id: str) -> str:
-    return f"claude://code/continue?session={desktop_id}&source=workbench_board" if desktop_id else ""
+    return f"claude://code/continue?session={desktop_id}&source=argus" if desktop_id else ""
 
 
 def find_transcript(sid: str) -> str:

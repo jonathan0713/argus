@@ -133,7 +133,7 @@ def test_desktop_ids_map_cli_sessions_to_the_app_and_skip_archived(tmp_path):
     (folder / "local_b.json").write_text(json.dumps({"cliSessionId": "c3", "isArchived": True}))
     (folder / "local_c.json").write_text("not json")
     assert sn.desktop_ids(tmp_path) == {"c1": "local_a", "c2": "local_a"}
-    assert sn.open_url("local_a") == "claude://code/continue?session=local_a&source=workbench_board"
+    assert sn.open_url("local_a") == "claude://code/continue?session=local_a&source=argus"
     assert sn.open_url("") == ""
 
 
