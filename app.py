@@ -222,6 +222,11 @@ def session_lines(r: dict) -> list[tuple[str, str, str]]:
 def notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str, str, str]]:
     """Desktop notices for sessions that just changed level: (urgency, summary, body). Nothing on the first read.
     A failed job is not announced here: jobq already sends its own notice when a job ends for good."""
+    return [n[1:] for n in session_notices(prev, sessions)]
+
+
+def session_notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str, str, str, str]]:
+    """notices() with the session id first: (id, urgency, summary, body), for the floating cards."""
     if prev is None:
         return []
     out = []
@@ -231,13 +236,13 @@ def notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str
             continue
         where = f"{r['project']}　" if r["project"] else ""
         if level == "attention":
-            out.append(("normal", "需要你介入", where + r["title"]))
+            out.append((r["id"], "normal", "需要你介入", where + r["title"]))
         elif level == "done" and old == "waiting":
-            out.append(("low", "工作跑完了", where + r["title"]))
+            out.append((r["id"], "low", "工作跑完了", where + r["title"]))
         elif level == "done" and old != "done":
             ran = (r["since"] - r["turn_started"]) / 60 if r.get("turn_started") else 0
             if ran >= DONE_NOTIFY_MINUTES:
-                out.append(("low", "完成了", f"{where}{r['title']}（跑了 {span(ran)}）"))
+                out.append((r["id"], "low", "完成了", f"{where}{r['title']}（跑了 {span(ran)}）"))
     return out
 
 
@@ -387,11 +392,11 @@ QLabel#time {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; }}
 QLabel#eta {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; color: {C['amber']}; }}
 QLabel#num {{ font-family: {MONO}; font-size: {px(30)}px; font-weight: 700; }}
 QLabel#stitle {{ font-size: {px(16)}px; }}
-QFrame#session {{ background: transparent; border-radius: 8px; border: 2px solid transparent; }}
+QFrame#session {{ background: transparent; border-radius: 8px; border: 3px solid transparent; }}
 QFrame#session:hover {{ background: {C['raised']}; }}
-QFrame#session[ring="lit"] {{ border: 2px solid {C['text']}; }}
-QFrame#session[ring="warn"] {{ border: 2px solid {C['warn']}; }}
-QFrame#session[ring="info"] {{ border: 2px solid {C['info']}; }}
+QFrame#session[ring="lit"] {{ border: 3px solid {C['text']}; }}
+QFrame#session[ring="warn"] {{ border: 3px solid {C['warn']}; }}
+QFrame#session[ring="info"] {{ border: 3px solid {C['info']}; }}
 QFrame#session QWidget {{ background: transparent; }}
 QToolButton#dismiss {{ background: transparent; color: {C['faint']}; border: none; font-size: {px(18)}px; padding: 0 4px; }}
 QToolButton#dismiss:hover {{ color: {C['text']}; }}
@@ -859,6 +864,83 @@ def run_app(a) -> int:
             self.setText(self.fontMetrics().elidedText(self.full, Qt.ElideRight, max(10, self.width())))
             super().resizeEvent(e)
 
+    class Dot(QtWidgets.QWidget):
+        """A state dot drawn, not typed: a filled disc, or a ring with a thick stroke that reads at a glance."""
+        def __init__(self, color, hollow=False, size=None):
+            super().__init__()
+            self.color, self.hollow = QtGui.QColor(color), hollow
+            d = size or px(16)
+            self.setFixedSize(d, d)
+
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            w = max(3, round(self.width() * 0.2))
+            if self.hollow:
+                p.setPen(QtGui.QPen(self.color, w))
+                p.setBrush(Qt.NoBrush)
+                r = QtCore.QRectF(self.rect()).adjusted(w / 2 + 1, w / 2 + 1, -w / 2 - 1, -w / 2 - 1)
+            else:
+                p.setPen(Qt.NoPen)
+                p.setBrush(self.color)
+                r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+            p.drawEllipse(r)
+            p.end()
+
+    class Popup(QtWidgets.QWidget):
+        """A card that floats over every window, top right, when a session needs the owner while the board is not
+        in front. It stays until clicked (opens the conversation, or the board for a terminal session), closed with
+        ×, or the session moves on; it never takes the keyboard focus."""
+        closed = QtCore.pyqtSignal(str)
+
+        def __init__(self, r, summary, body, open_board):
+            super().__init__(None, Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                             | Qt.WindowDoesNotAcceptFocus)
+            self.setAttribute(Qt.WA_ShowWithoutActivating)
+            self.setAttribute(Qt.WA_DeleteOnClose)
+            self.setAttribute(Qt.WA_TranslucentBackground)     # the rounded card is drawn by the frame inside
+            self.sid, self.level, self.url, self.open_board = r["id"], r["level"], r.get("open", ""), open_board
+            tone = LEVEL[r["level"]][1]
+            outer = QtWidgets.QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            frame = QtWidgets.QFrame()
+            frame.setObjectName("popup")
+            frame.setStyleSheet(f"QFrame#popup {{ background: {C['card']}; border: 3px solid {C[tone]}; "
+                                f"border-radius: 12px; }} QFrame#popup QWidget {{ background: transparent; }}")
+            outer.addWidget(frame)
+            row = QtWidgets.QHBoxLayout(frame)
+            row.setContentsMargins(px(14), px(10), px(8), px(10))
+            row.setSpacing(px(10))
+            row.addWidget(Dot(C[tone], hollow=r["level"] == "waiting", size=px(18)))
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(0)
+            head = text(summary, "faint")
+            head.setStyleSheet(f"color: {C[tone]}; font-weight: 700;")
+            col.addWidget(head)
+            col.addWidget(Elided(body, "stitle"))
+            row.addLayout(col, 1)
+            close = QtWidgets.QToolButton()
+            close.setObjectName("dismiss")
+            close.setText("×")
+            close.setCursor(Qt.PointingHandCursor)
+            close.clicked.connect(self.close)
+            row.addWidget(close, 0, Qt.AlignTop)
+            self.setCursor(Qt.PointingHandCursor)
+            self.setToolTip("點一下打開這個對話" if self.url else "點一下打開 Argus")
+            self.setFixedWidth(px(380))
+
+        def mousePressEvent(self, e):
+            if e.button() == Qt.LeftButton:
+                if self.url:
+                    QtGui.QDesktopServices.openUrl(QtCore.QUrl(self.url))
+                else:
+                    self.open_board()
+                self.close()
+
+        def closeEvent(self, e):
+            self.closed.emit(self.sid)
+            super().closeEvent(e)
+
     class SessionRow(QtWidgets.QFrame):
         """One session in 需要你處理, one line like a sidebar entry: title, project, and a dot on the right in its
         state's colour (yellow waits for the owner, blue done, a hollow grey ring while it runs). A click
@@ -900,9 +982,8 @@ def run_app(a) -> int:
             self.close.clicked.connect(lambda: self.dismissed.emit(self.sid))
             self.close.setVisible(False)
             line.addWidget(self.close)
-            dot = text("○" if r["level"] in ("running", "waiting") else "●")     # hollow: something still runs
-            dot.setStyleSheet(f"color: {C['faint'] if r['level'] == 'running' else C[tone]}; font-size: {px(15)}px;")
-            line.addWidget(dot)
+            line.addWidget(Dot(C["faint"] if r["level"] == "running" else C[tone],
+                               hollow=r["level"] in ("running", "waiting")))       # hollow: something still runs
             outer.addLayout(line)
             self.detail = QtWidgets.QWidget()
             box = QtWidgets.QVBoxLayout(self.detail)
@@ -974,6 +1055,7 @@ def run_app(a) -> int:
             self.data = None
             self.levels = None          # session id -> level at the last read, for the desktop notices
             self.hot = None             # parts too hot at the last read
+            self.popups = {}            # session id -> its floating card, while the board is not in front
             self.cards = []
             self.expanded = set()       # sessions whose details the owner opened, kept across reads
             self.phase = False
@@ -1217,6 +1299,37 @@ def run_app(a) -> int:
                 self.reading.addWidget(text("這一週沒有抓到大新聞" if f.get("fetched") else "第一次抓取中…", "faint"))
             self.reading.addStretch(1)
 
+        def float_up(self, r, summary, body):
+            old = self.popups.pop(r["id"], None)
+            if old:
+                old.close()
+            card_ = Popup(r, summary, body, self.show_full)
+            card_.closed.connect(lambda sid: self.popups.pop(sid, None) is not None and self.stack())
+            self.popups[r["id"]] = card_
+            self.stack()
+            card_.show()
+
+        def sink(self, sessions):
+            """A floating card leaves once its session has moved on (answered, a new turn, dismissed)."""
+            now_level = {r["id"]: r["level"] for r in sessions}
+            for sid, card_ in list(self.popups.items()):
+                if now_level.get(sid) != card_.level:
+                    card_.close()
+
+        def stack(self):
+            area = QtWidgets.QApplication.primaryScreen().availableGeometry()
+            y = area.top() + px(16)
+            for card_ in self.popups.values():
+                card_.adjustSize()
+                card_.move(area.right() - card_.width() - px(16), y)
+                y += card_.height() + px(10)
+
+        def changeEvent(self, e):
+            if e.type() == QtCore.QEvent.ActivationChange and self.isActiveWindow():
+                for card_ in list(self.popups.values()):       # the owner is at the board: the lines say it all
+                    card_.close()
+            super().changeEvent(e)
+
         # ---- behaviour
         def blink(self):
             self.phase = not self.phase
@@ -1378,8 +1491,12 @@ def run_app(a) -> int:
                 self.bars_note.setText(f"今天 {usage[-1]['heavy_hours']} 小時　{len(usage)} 天平均 {mean:.1f} 小時")
             for key, (headers, table_rows, row_tones) in tables(data).items():
                 self.tables[key].show_rows(headers, table_rows, row_tones)
-            for urgency, summary, body in notices(self.levels, sessions):
+            front = self.isActiveWindow() or self.small.isActiveWindow()
+            for sid, urgency, summary, body in session_notices(self.levels, sessions):
                 self.notify(urgency, summary, body)
+                if not front and not a.snapshot_png:
+                    self.float_up(next(r for r in sessions if r["id"] == sid), summary, body)
+            self.sink(sessions)
             self.levels = {r["id"]: r["level"] for r in sessions}
             heat, self.hot = hot_notices(self.hot, data)
             for urgency, summary, body in heat:
@@ -1434,6 +1551,12 @@ def run_app(a) -> int:
             window.light(window.data["sessions"][0]["id"])
             app.processEvents()
             window.grab().save(a.snapshot_png.replace(".png", "-lit.png"))
+            first = window.data["sessions"][0]
+            pop = Popup(first, LEVEL[first["level"]][0], first["title"], window.show_full)
+            pop.adjustSize()
+            pop.show()
+            app.processEvents()
+            pop.grab().save(a.snapshot_png.replace(".png", "-popup.png"))
         thread.quit()
         thread.wait()
         return 0

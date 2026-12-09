@@ -77,7 +77,9 @@ announce a release. Fetched at most hourly into `~/.cache/argus/feeds.json`; a s
 
 Temperatures (nvidia-smi and /sys/class/hwmon): the GPU within 5 °C of where it slows itself down, the CPU
 package within 5 °C of its critical temperature, or an SSD past its own warning temperature puts a red line at the
-top of 需要你處理, opens the headline with 溫度警報 and sends one critical desktop notice. A yellow or blue line blinks its outline until the owner hovers it; the session's next event makes it blink
+top of 需要你處理, opens the headline with 溫度警報 and sends one critical desktop notice. When a session starts waiting for the owner or finishes while the board is not the active window, a card also
+floats at the top right of the screen over every window, without taking the keyboard: a click opens the conversation
+(or the board), × closes it, and it leaves by itself once the session moves on or the board comes to the front. A yellow or blue line blinks its outline until the owner hovers it; the session's next event makes it blink
 again. Failed jobs and branches that belong to no session are not listed here (owner, 2026-12-09: 其他 went
 unread); the 工作 and 分支與 PR pages and the tiles still show them.
 
