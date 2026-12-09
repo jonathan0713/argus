@@ -365,8 +365,9 @@ QLabel#jobname {{ font-size: {px(30)}px; font-weight: 700; }}
 QLabel#time {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; }}
 QLabel#eta {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; color: {C['amber']}; }}
 QLabel#num {{ font-family: {MONO}; font-size: {px(30)}px; font-weight: 700; }}
-QLabel#stitle {{ font-size: {px(17)}px; font-weight: 700; }}
-QFrame#session {{ background: {C['raised']}; border-radius: 10px; border: 2px solid transparent; }}
+QLabel#stitle {{ font-size: {px(16)}px; }}
+QFrame#session {{ background: transparent; border-radius: 8px; border: 2px solid transparent; }}
+QFrame#session:hover {{ background: {C['raised']}; }}
 QFrame#session[lit="true"] {{ border: 2px solid {C['text']}; }}
 QFrame#session QWidget {{ background: transparent; }}
 QToolButton#dismiss {{ background: transparent; color: {C['faint']}; border: none; font-size: {px(18)}px; padding: 0 4px; }}
@@ -804,50 +805,81 @@ def run_app(a) -> int:
         def mouseDoubleClickEvent(self, _e):
             self.opened.emit()
 
-    class SessionCard(QtWidgets.QFrame):
-        """One session in 需要你處理: a dot in its level's colour, the title, where it stands, and its jobs, failures and
-        branch. Hovering it lights the jobs it queued; × stops following it until it has news."""
+    class Elided(QtWidgets.QLabel):
+        """One line of text that ends in … when the row is too narrow."""
+        def __init__(self, full, name=None):
+            super().__init__()
+            self.full = full
+            if name:
+                self.setObjectName(name)
+            self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+            self.setText(full)
+
+        def resizeEvent(self, e):
+            self.setText(self.fontMetrics().elidedText(self.full, Qt.ElideRight, max(10, self.width())))
+            super().resizeEvent(e)
+
+    class SessionRow(QtWidgets.QFrame):
+        """One session in 需要你處理, one line like a sidebar entry: title, project, and a dot on the right in its
+        state's colour (red error, yellow waits for the owner, blue done, a hollow grey ring while it runs). A click
+        opens its jobs, failures and branch below the line; hovering outlines its jobs on the left; × (shown on
+        hover) stops following it until it has news."""
         hovered = QtCore.pyqtSignal(str)
         dismissed = QtCore.pyqtSignal(str)
+        toggled = QtCore.pyqtSignal(str, bool)
 
-        def __init__(self, r, now, many_projects):
+        def __init__(self, r, now, many_projects, expanded):
             super().__init__()
             self.setObjectName("session")
             self.sid = r["id"]
-            self.job_ids = {j["id"] for j in r["jobs"]} | {j["id"] for j in r["failed"]}
             word, tone = LEVEL[r["level"]]
-            color = C[tone] if r["level"] != "running" else C["sub"]
-            box = QtWidgets.QVBoxLayout(self)
-            box.setContentsMargins(px(14), px(10), px(8), px(10))
-            box.setSpacing(px(3))
-            head = QtWidgets.QHBoxLayout()
-            head.setSpacing(8)
-            title = text(f'<span style="color:{color}">●</span>　{html.escape(r["title"])}', "stitle", wrap=True)
-            title.setTextFormat(Qt.RichText)
-            head.addWidget(title, 1)
-            close = QtWidgets.QToolButton()
-            close.setObjectName("dismiss")
-            close.setText("×")
-            close.setCursor(Qt.PointingHandCursor)
-            close.setToolTip("取消關注：先收起來，這個 session 有新事件時會再出現")
-            close.clicked.connect(lambda: self.dismissed.emit(self.sid))
-            head.addWidget(close, 0, Qt.AlignTop)
-            box.addLayout(head)
-            where = (html.escape(r["project"]) + "　") if many_projects and r["project"] else ""
-            meta = text(f'{where}<span style="color:{color}">{word}</span>　{ago(r["since"], now)}', "faint")
+            outer = QtWidgets.QVBoxLayout(self)
+            outer.setContentsMargins(px(10), px(6), px(6), px(6))
+            outer.setSpacing(px(4))
+            line = QtWidgets.QHBoxLayout()
+            line.setSpacing(px(8))
+            line.addWidget(Elided(r["title"], "stitle"), 1)
+            if many_projects and r["project"]:
+                line.addWidget(text(r["project"], "faint"))
+            self.close = QtWidgets.QToolButton()
+            self.close.setObjectName("dismiss")
+            self.close.setText("×")
+            self.close.setCursor(Qt.PointingHandCursor)
+            self.close.setToolTip("取消關注：先收起來，這個 session 有新事件時會再出現")
+            self.close.clicked.connect(lambda: self.dismissed.emit(self.sid))
+            self.close.setVisible(False)
+            line.addWidget(self.close)
+            dot = text("○" if r["level"] == "running" else "●")
+            dot.setStyleSheet(f"color: {C['faint'] if r['level'] == 'running' else C[tone]}; font-size: {px(15)}px;")
+            line.addWidget(dot)
+            outer.addLayout(line)
+            self.detail = QtWidgets.QWidget()
+            box = QtWidgets.QVBoxLayout(self.detail)
+            box.setContentsMargins(px(4), 0, 0, px(2))
+            box.setSpacing(px(2))
+            meta = text(f'<span style="color:{C[tone] if r["level"] != "running" else C["sub"]}">{word}</span>　'
+                        f'{ago(r["since"], now)}' + (f"　分支 {html.escape(r['branch'])}" if r["branch"] else ""), "faint")
             meta.setTextFormat(Qt.RichText)
             box.addWidget(meta)
-            for line, tone_, job_id in session_lines(r):
-                body = html.escape(line)
+            for body, tone_, job_id in session_lines(r):
+                body = html.escape(body)
                 if job_id:
                     body = f'<a href="{log_url(job_id)}" style="color:{C[tone_]}">{body}</a>'
-                w = text(f'<span style="color:{C[tone_]}">{body}</span>', wrap=True)
+                w = text(f'<span style="color:{C[tone_]}">{body}</span>', "faint", wrap=True)
                 w.setTextFormat(Qt.RichText)
                 w.setOpenExternalLinks(True)
                 box.addWidget(w)
-            self.setToolTip(f"session {self.sid}\n{r['cwd']}" + (f"\n分支 {r['branch']}" if r["branch"] else "")
-                            + "\n滑鼠停在這裡時，左邊它派的工作會亮框")
+            self.detail.setVisible(expanded)
+            outer.addWidget(self.detail)
+            self.setCursor(Qt.PointingHandCursor)
+            self.setToolTip(f"{word}，{ago(r['since'], now)}" + (f"（{ASKS.get(r['asks'], r['asks'])}）" if r["asks"] else "")
+                            + "\n點一下展開或收起；滑鼠停著時，左邊它派的工作會亮框")
             self.set_lit(False)
+
+        def mousePressEvent(self, e):
+            if e.button() == Qt.LeftButton:
+                self.detail.setVisible(not self.detail.isVisible())
+                self.toggled.emit(self.sid, self.detail.isVisible())
 
         def set_lit(self, on):
             self.setProperty("lit", "true" if on else "false")
@@ -855,9 +887,11 @@ def run_app(a) -> int:
             self.style().polish(self)
 
         def enterEvent(self, _e):
+            self.close.setVisible(True)
             self.hovered.emit(self.sid)
 
         def leaveEvent(self, _e):
+            self.close.setVisible(False)
             self.hovered.emit("")
 
     class Window(QtWidgets.QWidget):
@@ -869,6 +903,7 @@ def run_app(a) -> int:
             self.data = None
             self.levels = None          # session id -> level at the last read, for the desktop notices
             self.cards = []
+            self.expanded = set()       # sessions whose details the owner opened, kept across reads
             self.settings = settings
             self.keep_in_tray = self.settings.value("keep_in_tray", False, type=bool)
             root = QtWidgets.QVBoxLayout(self)
@@ -982,7 +1017,7 @@ def run_app(a) -> int:
             holder = QtWidgets.QWidget()
             self.needs = QtWidgets.QVBoxLayout(holder)
             self.needs.setContentsMargins(0, 4, 6, 0)
-            self.needs.setSpacing(10)
+            self.needs.setSpacing(px(2))
             scroll = QtWidgets.QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setWidget(holder)
@@ -1148,13 +1183,14 @@ def run_app(a) -> int:
             sessions = data.get("sessions", [])
             many = data["summary"][0].get("projects", 1) > 1
             for r in sessions:
-                c = SessionCard(r, now, many)
+                c = SessionRow(r, now, many, r["id"] in self.expanded)
                 c.hovered.connect(self.light)
+                c.toggled.connect(lambda sid, on: self.expanded.add(sid) if on else self.expanded.discard(sid))
                 c.dismissed.connect(self.dismiss)
                 self.cards.append(c)
                 self.needs.addWidget(c)
             if sessions and data["attention"]:
-                self.needs.addSpacing(6)
+                self.needs.addSpacing(10)
                 self.needs.addWidget(text("其他", "caps"))
             for r in data["attention"]:
                 kind, tone = KIND.get(r["kind"], (r["kind"], "muted"))
@@ -1242,6 +1278,9 @@ def run_app(a) -> int:
         app.processEvents()
         window.small.grab().save(a.snapshot_png.replace(".png", "-small.png"))
         if window.data and window.data.get("sessions"):           # and once with the first session lit, as on hover
+            window.expanded.add(window.data["sessions"][0]["id"])      # its details open, as after a click
+            window.on_data(window.data)
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)   # the old rows, now
             window.light(window.data["sessions"][0]["id"])
             app.processEvents()
             window.grab().save(a.snapshot_png.replace(".png", "-lit.png"))
