@@ -245,6 +245,35 @@ def transcript_facts(path: str | Path) -> dict:
     return facts
 
 
+DESKTOP_SESSIONS = Path.home() / ".config" / "Claude" / "claude-code-sessions"
+_desktop_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+def desktop_ids(root: Path = DESKTOP_SESSIONS) -> dict[str, str]:
+    """CLI session id -> the Claude desktop app's own id (local_...), from the app's session records. The app opens a
+    session from claude://code/continue?session=<local id>; it does not accept the CLI id. A session not started in
+    the desktop app has no record and no link."""
+    out: dict[str, str] = {}
+    for path in root.glob("*/*/local_*.json") if root.is_dir() else []:
+        try:
+            mtime = path.stat().st_mtime
+            hit = _desktop_cache.get(str(path))
+            if not hit or hit[0] != mtime:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                ids = [d.get("cliSessionId"), d.get("lastAssistantCliSessionId")] if not d.get("isArchived") else []
+                hit = (mtime, [path.stem] + [i for i in ids if i])
+                _desktop_cache[str(path)] = hit
+        except (OSError, ValueError):
+            continue
+        for cli in hit[1][1:]:
+            out[cli] = hit[1][0]
+    return out
+
+
+def open_url(desktop_id: str) -> str:
+    return f"claude://code/continue?session={desktop_id}&source=workbench_board" if desktop_id else ""
+
+
 def find_transcript(sid: str) -> str:
     hits = list(TRANSCRIPTS.glob(f"*/{sid}.jsonl")) if TRANSCRIPTS.is_dir() else []
     return str(hits[0]) if hits else ""
@@ -293,15 +322,16 @@ LEVEL_ORDER = {"attention": 0, "done": 1, "running": 2, "idle": 3}
 
 
 def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dict], projects: list[dict],
-                 dismissed: dict[str, float], now: float) -> list[dict]:
+                 dismissed: dict[str, float], now: float, links: dict[str, str] | None = None) -> list[dict]:
     """One row per session worth showing: what state it is in (level: attention, done, running, idle), the jobs it
-    queued that run, wait or failed, and its branch when that branch is not pushed. A failed job does not change the
+    queued that run, wait or failed, a link that opens it in the desktop app (links: CLI id -> app id), and its branch when that branch is not pushed. A failed job does not change the
     level or bring a dismissed session back (owner, 2026-12-09: the agent usually fixes it on its own); it is listed
     in the session's details. Sessions known only from jobq show while they have jobs running or queued."""
     by_session: dict[str, list[dict]] = {}
     for j in jobs:
         if j.get("session"):
             by_session.setdefault(j["session"], []).append(j)
+    links = links or {}
     rows = []
     for sid in set(sessions) | set(by_session):
         st = sessions.get(sid, {})
@@ -337,7 +367,7 @@ def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dic
                      "asks": st.get("asks", ""), "turn_started": st.get("turn_started"),
                      "jobs": [{"id": j["id"], "name": j["name"], "state": j["state"]} for j in active],
                      "failed": [{"id": j["id"], "name": j["name"], "reason": j.get("reason") or ""} for j in failed],
-                     "branches": unpushed, "branch": branch, "cwd": cwd})
+                     "branches": unpushed, "branch": branch, "cwd": cwd, "open": open_url(links.get(sid, ""))})
     rows.sort(key=lambda r: (LEVEL_ORDER[r["level"]], -r["at"]))
     return rows
 
@@ -424,7 +454,8 @@ def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, sl
         "away": (Path.home() / ".claude" / "away").exists(),
         **disk(mount),
     }
-    sessions = session_rows(load_sessions(state_dir), jobs, branches, projects, load_dismissed(state_dir), now)
+    sessions = session_rows(load_sessions(state_dir), jobs, branches, projects, load_dismissed(state_dir), now,
+                           desktop_ids())
     claimed = frozenset((r["project"], b) for r in sessions for b in r["branches"])
     summary.update({f"sessions_{lv}": sum(r["level"] == lv for r in sessions) for lv in LEVEL_ORDER})
     return {"summary": [summary], "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,

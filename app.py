@@ -838,6 +838,14 @@ def run_app(a) -> int:
             outer.setSpacing(px(4))
             line = QtWidgets.QHBoxLayout()
             line.setSpacing(px(8))
+            self.url = r.get("open", "")
+            self.more = QtWidgets.QToolButton()
+            self.more.setObjectName("dismiss")
+            self.more.setText("▾" if expanded else "▸")
+            self.more.setCursor(Qt.PointingHandCursor)
+            self.more.setToolTip("展開或收起它的工作、失敗與分支")
+            self.more.clicked.connect(self.flip)
+            line.addWidget(self.more)
             line.addWidget(Elided(r["title"], "stitle"), 1)
             if many_projects and r["project"]:
                 line.addWidget(text(r["project"], "faint"))
@@ -873,13 +881,22 @@ def run_app(a) -> int:
             outer.addWidget(self.detail)
             self.setCursor(Qt.PointingHandCursor)
             self.setToolTip(f"{word}，{ago(r['since'], now)}" + (f"（{ASKS.get(r['asks'], r['asks'])}）" if r["asks"] else "")
-                            + "\n點一下展開或收起；滑鼠停著時，左邊它派的工作會亮框")
+                            + ("\n點一下打開 Claude app 裡的這個對話" if r.get("open") else "\n點一下展開或收起（終端機的 session，app 裡沒有）")
+                            + "\n▸ 展開細節；滑鼠停著時，左邊它派的工作會亮框")
             self.set_lit(False)
 
+        def flip(self):
+            self.detail.setVisible(not self.detail.isVisible())
+            self.more.setText("▾" if self.detail.isVisible() else "▸")
+            self.toggled.emit(self.sid, self.detail.isVisible())
+
         def mousePressEvent(self, e):
-            if e.button() == Qt.LeftButton:
-                self.detail.setVisible(not self.detail.isVisible())
-                self.toggled.emit(self.sid, self.detail.isVisible())
+            if e.button() != Qt.LeftButton:
+                return
+            if self.url:        # into the conversation in the Claude desktop app
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl(self.url))
+            else:               # a terminal session: the app has no link to it
+                self.flip()
 
         def set_lit(self, on):
             self.setProperty("lit", "true" if on else "false")

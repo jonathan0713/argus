@@ -124,3 +124,14 @@ def test_notices_only_on_change_and_long_turns():
 
 def test_a_session_open_before_the_hook_shows_at_its_next_tool_call(tmp_path):
     assert hook.record(ev("PostToolUse", tool_name="Bash"), tmp_path, now=5)["state"] == "running"
+
+
+def test_desktop_ids_map_cli_sessions_to_the_app_and_skip_archived(tmp_path):
+    folder = tmp_path / "acct" / "org"
+    folder.mkdir(parents=True)
+    (folder / "local_a.json").write_text(json.dumps({"cliSessionId": "c1", "lastAssistantCliSessionId": "c2"}))
+    (folder / "local_b.json").write_text(json.dumps({"cliSessionId": "c3", "isArchived": True}))
+    (folder / "local_c.json").write_text("not json")
+    assert sn.desktop_ids(tmp_path) == {"c1": "local_a", "c2": "local_a"}
+    assert sn.open_url("local_a") == "claude://code/continue?session=local_a&source=workbench_board"
+    assert sn.open_url("") == ""
