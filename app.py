@@ -41,7 +41,7 @@ STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執
          "cancelled": ("已取消", ""), "blocked": ("被擋住", "bad")}
 KIND = {"failed_job": ("工作失敗", "bad"), "stale_pr": ("PR 待合併", "warn"), "unpushed": ("未推送", "warn"),
         "decision": ("待你決定", "muted")}
-LEVEL = {"error": ("出錯", "bad"), "attention": ("等你介入", "warn"), "done": ("完成", "info"), "running": ("執行中", "muted"),
+LEVEL = {"attention": ("等你介入", "warn"), "done": ("完成", "info"), "running": ("執行中", "muted"),
          "idle": ("閒置", "muted")}
 ASKS = {"AskUserQuestion": "在等你回答問題", "ExitPlanMode": "在等你核准計畫"}
 FLAG = {"push": "超過一天未推送", "merge": "超過兩天未合併"}
@@ -204,7 +204,7 @@ def session_lines(r: dict) -> list[tuple[str, str, str]]:
         asks = r.get("asks") or ""
         out.append((ASKS.get(asks) or ("在等你核准 " + asks if asks else "在等你"), "warn", ""))
     for j in r["failed"]:
-        out.append((f"#{j['id']} {j['name']} 失敗" + (f"：{j['reason']}" if j["reason"] else ""), "bad", j["id"]))
+        out.append((f"#{j['id']} {j['name']} 失敗" + (f"：{j['reason']}" if j["reason"] else ""), "sub", j["id"]))
     if r["jobs"]:
         words = "、".join(f"#{j['id']} {STATE.get(j['state'], (j['state'],))[0]}" for j in r["jobs"][:6])
         more = f" 等 {len(r['jobs'])} 個" if len(r["jobs"]) > 6 else ""
@@ -237,7 +237,7 @@ def notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str
 def attention_counts(data: dict) -> list[tuple[str, int, str]]:
     """(label, how many, tone) per kind of thing that needs the owner, in a fixed order, zero counts left out."""
     out = []
-    for level in ("error", "attention", "done"):
+    for level in ("attention", "done"):
         n = sum(r["level"] == level for r in data.get("sessions", []))
         if n:
             out.append((f"session {LEVEL[level][0]}", n, LEVEL[level][1]))
@@ -821,7 +821,7 @@ def run_app(a) -> int:
 
     class SessionRow(QtWidgets.QFrame):
         """One session in 需要你處理, one line like a sidebar entry: title, project, and a dot on the right in its
-        state's colour (red error, yellow waits for the owner, blue done, a hollow grey ring while it runs). A click
+        state's colour (yellow waits for the owner, blue done, a hollow grey ring while it runs). A click
         opens its jobs, failures and branch below the line; hovering outlines its jobs on the left; × (shown on
         hover) stops following it until it has news."""
         hovered = QtCore.pyqtSignal(str)
@@ -1238,7 +1238,7 @@ def run_app(a) -> int:
             self.levels = {r["id"]: r["level"] for r in sessions}
             s = data["summary"][0]
             kind = ("attention" if s.get("sessions_attention") else "running" if s["running"]
-                    else "failed" if s["failed_24h"] or s.get("sessions_error") else "idle")
+                    else "failed" if s["failed_24h"] else "idle")
             self.tray.setIcon(self.icon(kind))
             self.setWindowIcon(self.icon(kind))
             self.tick()

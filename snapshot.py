@@ -289,14 +289,15 @@ def project_of(cwd: str, projects: list[dict]) -> str:
     return best.split("\0")[1] if best else (Path(cwd).name if cwd else "")
 
 
-LEVEL_ORDER = {"error": 0, "attention": 1, "done": 2, "running": 3, "idle": 4}
+LEVEL_ORDER = {"attention": 0, "done": 1, "running": 2, "idle": 3}
 
 
 def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dict], projects: list[dict],
                  dismissed: dict[str, float], now: float) -> list[dict]:
-    """One row per session worth showing: what state it is in (level: error, attention, done, running, idle), the jobs
-    it queued that run, wait or failed, and its branch when that branch is not pushed. Sessions known only from jobq
-    (queued before the hook existed) show while they have jobs running, queued, or failed in the last day."""
+    """One row per session worth showing: what state it is in (level: attention, done, running, idle), the jobs it
+    queued that run, wait or failed, and its branch when that branch is not pushed. A failed job does not change the
+    level or bring a dismissed session back (owner, 2026-12-09: the agent usually fixes it on its own); it is listed
+    in the session's details. Sessions known only from jobq show while they have jobs running or queued."""
     by_session: dict[str, list[dict]] = {}
     for j in jobs:
         if j.get("session"):
@@ -314,12 +315,9 @@ def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dic
         unpushed = [b["branch"] for b in branches
                     if b["flag"] == "push" and b["branch"] == branch and b.get("project", "") == project]
         state = st.get("state", "")
-        last = max([st.get("at") or 0] + [j.get("ended") or 0 for j in failed])
+        last = st.get("at") or 0
         seen = dismissed.get(sid, 0)
-        new_failures = [j for j in failed if (j.get("ended") or 0) > seen]
-        if new_failures:
-            level = "error"
-        elif state == "needs_you":
+        if state == "needs_you":
             level = "attention"
         elif state == "done":
             level = "done"
@@ -330,7 +328,7 @@ def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dic
         recent = now - last < SESSION_HOURS * 3600
         if level == "idle" and not active:
             continue
-        if state == "ended" and not active and not new_failures:
+        if state == "ended" and not active:
             continue
         if not (recent or active) or (last <= seen and not active):
             continue

@@ -54,10 +54,10 @@ def test_sessions_take_their_jobs_failures_and_unpushed_branch(monkeypatch):
     branches = [{"branch": "claude/a", "flag": "push", "project": "lab"}, {"branch": "claude/a", "flag": "push", "project": "m"}]
     rows = {r["id"]: r for r in sn.session_rows(sessions, jobs, branches, PROJECTS, {}, now)}
     s1 = rows["s1"]
-    assert (s1["level"], s1["project"], s1["title"]) == ("error", "lab", "訓練 A")
+    assert (s1["level"], s1["project"], s1["title"]) == ("running", "lab", "訓練 A")    # a failure does not turn it red
     assert [j["id"] for j in s1["jobs"]] == ["1", "2"] and [j["id"] for j in s1["failed"]] == ["3"]
     assert s1["branches"] == ["claude/a"] and rows["s2"]["level"] == "attention" and rows["s2"]["branches"] == ["claude/a"]
-    assert [r["id"] for r in sn.session_rows(sessions, jobs, branches, PROJECTS, {}, now)] == ["s1", "s2"]   # worst first
+    assert [r["id"] for r in sn.session_rows(sessions, jobs, branches, PROJECTS, {}, now)] == ["s2", "s1"]   # waiting first
 
 
 def test_a_dismissed_session_hides_until_something_new_happens(monkeypatch):
@@ -69,9 +69,10 @@ def test_a_dismissed_session_hides_until_something_new_happens(monkeypatch):
     assert sn.session_rows(sessions, [], [], PROJECTS, {"s1": now - 300}, now) == []
     sessions["s1"].update(state="needs_you", at=now - 10)                       # a new event after the dismissal
     assert [r["level"] for r in sn.session_rows(sessions, [], [], PROJECTS, {"s1": now - 300}, now)] == ["attention"]
-    old_fail = [job("9", "failed", ended=now - 400)]
-    assert sn.session_rows({}, old_fail, [], PROJECTS, {"s1": now - 300}, now) == []   # a failure from before it
-    assert sn.session_rows({}, old_fail, [], PROJECTS, {}, now)[0]["level"] == "error"
+    new_fail = [job("9", "failed", ended=now - 5)]
+    sessions["s1"].update(state="done", at=now - 400)
+    assert sn.session_rows(sessions, new_fail, [], PROJECTS, {"s1": now - 300}, now) == []   # a failure brings nothing back
+    assert sn.session_rows({}, new_fail, [], PROJECTS, {}, now) == []                        # nor shows a session alone
 
 
 def test_ended_and_idle_sessions_without_jobs_do_not_show(monkeypatch):
@@ -103,9 +104,9 @@ def card(level, **extra):
 
 def test_card_lines_say_what_waits_failed_runs_and_is_unpushed():
     import app
-    r = card("error", asks="", failed=[{"id": "3", "name": "j3", "reason": "exit code 1"}],
+    r = card("running", asks="", failed=[{"id": "3", "name": "j3", "reason": "exit code 1"}],
              jobs=[{"id": "1", "state": "running"}, {"id": "2", "state": "queued"}], branches=["claude/a"])
-    assert app.session_lines(r) == [("#3 j3 失敗：exit code 1", "bad", "3"), ("工作 #1 執行中、#2 排隊中", "sub", ""),
+    assert app.session_lines(r) == [("#3 j3 失敗：exit code 1", "sub", "3"), ("工作 #1 執行中、#2 排隊中", "sub", ""),
                                     ("分支 claude/a 超過一天未推送", "warn", "")]
     assert app.session_lines(card("attention", asks="AskUserQuestion"))[0] == ("在等你回答問題", "warn", "")
     assert app.session_lines(card("attention", asks="Bash"))[0] == ("在等你核准 Bash", "warn", "")
@@ -119,7 +120,6 @@ def test_notices_only_on_change_and_long_turns():
     long_turn = card("done", since=1000.0, turn_started=1000.0 - 600)
     assert app.notices({"s1": "running"}, [long_turn]) == [("low", "完成了", "lab　訓練 A（跑了 10 分鐘）")]
     assert app.notices({"s1": "running"}, [card("done", turn_started=1000.0 - 30)]) == []   # a short answer: quiet
-    assert app.notices({}, [card("error")]) == []                                        # jobq announces failures
 
 
 def test_a_session_open_before_the_hook_shows_at_its_next_tool_call(tmp_path):

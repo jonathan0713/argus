@@ -44,11 +44,12 @@ reaches the model's context, always exits 0, and takes about 20 ms. `python3 hoo
 would add to `~/.claude/settings.json`; `--apply` backs the file up and adds them as separate matcher groups beside the
 owner's hooks; `--remove` takes them out again.
 
-In 需要你處理 each recent session is one line, worst first, like a sidebar entry: its title and a dot, red when a job it queued failed (jobq's `session` field
-says who queued what), yellow when it waits for the owner (a permission, a question, a plan), blue when its turn is
-done, a hollow grey ring while it runs. A click opens a few lines below it with its running and queued jobs, its failures (a click opens the log) and its
-branch when the branch is over a day unpushed. Hovering a card outlines its jobs on the left, and hovering a job
-outlines its session. × stops following a session (`dismissed.json` in the same folder, the one thing the board
+In 需要你處理 each recent session is one line, waiting ones first, like a sidebar entry: its title and a dot, yellow
+when it waits for the owner (a permission, a question, a plan), blue when its turn is done, a hollow grey ring while
+it runs. A failed job does not colour the line or bring a dismissed session back (owner, 2026-12-09: the agent usually
+fixes it itself). A click opens a few lines below it with its running and queued jobs (jobq's `session` field says
+who queued what), its failures (a click opens the log) and its branch when the branch is over a day unpushed.
+Hovering a line outlines its jobs on the left, and hovering a job outlines its session. × stops following a session (`dismissed.json` in the same folder, the one thing the board
 writes); the next event in that session brings it back. Failed jobs and branches that belong to no session stay under
 其他 with STATUS's decisions.
 
