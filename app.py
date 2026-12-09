@@ -102,10 +102,11 @@ def headline(data: dict, now: float) -> str:
     else:
         first = "佇列是空的，GPU 現在可以用。"
     needs = [f"{n} 個{' ' if label[:1].isascii() else ''}{label}" for label, n, _ in attention_counts(data)
-             if label != "溫度過高"]
+             if label not in ("溫度過高", "排程卡住")]
     second = ("需要你看的：" + "、".join(needs) + "。") if needs else "沒有 session 在等你。"
     heat = "".join(f"{line}。" for line in hot_lines(data))
-    return (f"溫度警報：{heat}" if heat else "") + first + second
+    stuck = f"排程卡住：{len(data['stuck'])} 個工作被資源擋住，見右邊。" if data.get("stuck") else ""
+    return (f"溫度警報：{heat}" if heat else "") + stuck + first + second
 
 
 def last_done(data: dict) -> str:
@@ -251,6 +252,8 @@ def attention_counts(data: dict) -> list[tuple[str, int, str]]:
     failed jobs and STATUS decisions are not counted here (owner, 2026-12-09: 其他 went unread); their pages and the
     tiles still show them."""
     out = [("溫度過高", len(hot_lines(data)), "bad")] if hot_lines(data) else []
+    if data.get("stuck"):
+        out.append(("排程卡住", len(data["stuck"]), "bad"))
     for level in ("attention", "done"):
         n = sum(r["level"] == level for r in data.get("sessions", []))
         if n:
@@ -290,6 +293,33 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
             *([("STATUS 未收進", s["status_pending"], s["status_pending"] > 0)] if s.get("status_kept", True) else []),
             ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False),
             ("GPU 溫度 °C", s.get("gpu_c"), any(t["hot"] and t["name"].startswith("GPU") for t in data.get("temps", [])))]
+
+
+def stuck_lines(data: dict) -> list[str]:
+    """One line per job the machine holds back, for the top of 需要你處理: what, why, how long, who holds the GPU."""
+    out = []
+    for r in data.get("stuck", []):
+        if r["kind"] == "wait":
+            line = f"#{r['id']} {r['name']} 卡了 {span(r['minutes'])}：{r['why']}"
+        else:
+            line = (f"#{r['id']} {r['name']} 因資源不足失敗（{r['why'][:60]}），"
+                    f"擋住 {'、'.join('#' + b for b in r['blocks'])}")
+        holders = [h for h in r.get("holders", []) if h["gb"] >= 0.5]
+        if holders:
+            line += "；GPU 被 " + "、".join(f"{'jobq #' + h['job'] if h['job'] else h['cmd']}（{h['gb']:g} G）"
+                                           for h in holders[:3]) + " 占著"
+        out.append(line)
+    return out
+
+
+def stuck_notices(prev: set[str] | None, data: dict) -> tuple[list[tuple[str, str, str]], set[str]]:
+    """A critical desktop notice (it stays on screen) when a job becomes stuck; once per job and kind."""
+    keys = {f"{r['id']}:{r['kind']}" for r in data.get("stuck", [])}
+    if prev is None:
+        return [], keys
+    out = [("critical", "排程卡住", line) for r, line in zip(data.get("stuck", []), stuck_lines(data))
+           if f"{r['id']}:{r['kind']}" not in prev]
+    return out, keys
 
 
 def hot_lines(data: dict) -> list[str]:
@@ -1055,6 +1085,7 @@ def run_app(a) -> int:
             self.data = None
             self.levels = None          # session id -> level at the last read, for the desktop notices
             self.hot = None             # parts too hot at the last read
+            self.stuck = None           # jobs held back by the machine at the last read
             self.popups = {}            # session id -> its floating card, while the board is not in front
             self.cards = []
             self.expanded = set()       # sessions whose details the owner opened, kept across reads
@@ -1459,6 +1490,10 @@ def run_app(a) -> int:
                 c.dismissed.connect(self.dismiss)
                 self.cards.append(c)
                 self.needs.addWidget(c)
+            for line in reversed(stuck_lines(data)):
+                w = text(f"● {line}", wrap=True)
+                w.setStyleSheet(f"color: {C['bad']}; font-weight: 700; padding-left: {px(10)}px;")
+                self.needs.insertWidget(0, w)
             for line in hot_lines(data):
                 w = text(f"● {line}")
                 w.setStyleSheet(f"color: {C['bad']}; font-weight: 700; padding-left: {px(10)}px;")
@@ -1498,6 +1533,9 @@ def run_app(a) -> int:
                     self.float_up(next(r for r in sessions if r["id"] == sid), summary, body)
             self.sink(sessions)
             self.levels = {r["id"]: r["level"] for r in sessions}
+            jam, self.stuck = stuck_notices(self.stuck, data)
+            for urgency, summary, body in jam:
+                self.notify(urgency, summary, body)
             heat, self.hot = hot_notices(self.hot, data)
             for urgency, summary, body in heat:
                 self.notify(urgency, summary, body)

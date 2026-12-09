@@ -248,3 +248,49 @@ def test_heat_is_said_first_and_announced_once():
     assert app.hot_notices(None, data) == ([], {"GPU"})                              # first read: no notice
     assert app.hot_notices(set(), data) == ([("critical", "溫度過高", "GPU 84°C，超過警戒 83°C")], {"GPU"})
     assert app.hot_notices({"GPU"}, data)[0] == []                                   # still hot: said already
+
+
+def _job(jid, state, lane="heavy", **kw):
+    return {"id": jid, "name": f"j{jid}", "state": state, "lane": lane, **kw}
+
+
+def test_last_nights_gpu_wait_and_preflight_failure_are_both_alerts(tmp_path):
+    now = 100_000.0
+    holders = [{"pid": 7, "cmd": "python3 serve.py", "gb": 4.1, "job": ""}]
+    waiting = [_job("3018", "done"),
+               _job("3019", "queued", wait_reason="GPU: need 13.9 GB free, have 9.8", waiting_since=now - 74 * 60)]
+    rows = sn.stuck_rows(waiting, tmp_path, now, holders)
+    assert [(r["id"], r["kind"], r["minutes"]) for r in rows] == [("3019", "wait", 74)]
+    assert rows[0]["holders"] == holders
+    assert sn.stuck_rows(waiting, tmp_path, now - 70 * 60, holders) == []          # 4 minutes: still a wait
+    busy = waiting + [_job("3030", "running")]
+    assert sn.stuck_rows(busy, tmp_path, now, holders) == []                      # its lane is working
+    other = [_job("3019", "queued", wait_reason="next", waiting_since=now - 3600)]
+    assert sn.stuck_rows(other, tmp_path, now, holders) == []                     # not the machine's doing
+
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "3019.log").write_text(
+        "...\nInsufficientResources: training resource preflight failed; NVIDIA GPU memory: need 14.0 GiB, "
+        "have 13.8 GiB\n")
+    failed = [_job("3019", "failed", ended=now - 600, reason="exit code 1"),
+              _job("3020", "blocked", blocked_by="3019"), _job("3021", "blocked", blocked_by="3019")]
+    rows = sn.stuck_rows(failed, tmp_path, now, holders)
+    assert [(r["kind"], r["blocks"]) for r in rows] == [("failed", ["3020", "3021"])]
+    assert rows[0]["why"].startswith("resource preflight failed; NVIDIA GPU memory: need 14.0 GiB")
+    (tmp_path / "logs" / "3019.log").write_text("AssertionError: shapes differ\n")
+    assert sn.stuck_rows(failed, tmp_path, now, holders) == []                    # a bug, not the machine
+
+
+def test_stuck_jobs_lead_the_board_and_are_announced_once():
+    import app
+    data = {**SNAP, "stuck": [{"id": "3019", "name": "train", "kind": "wait", "minutes": 74,
+                               "why": "GPU: need 13.9 GB free, have 9.8", "blocks": [],
+                               "holders": [{"pid": 7, "cmd": "python3 serve.py", "gb": 4.1, "job": ""},
+                                           {"pid": 8, "cmd": "sunshine", "gb": 0.2, "job": ""}]}]}
+    line = "#3019 train 卡了 1 小時 14 分：GPU: need 13.9 GB free, have 9.8；GPU 被 python3 serve.py（4.1 G） 占著"
+    assert app.stuck_lines(data) == [line]
+    assert app.attention_counts(data)[0] == ("排程卡住", 1, "bad")
+    assert app.headline(data, 0).startswith("排程卡住：1 個工作被資源擋住")
+    assert app.stuck_notices(None, data) == ([], {"3019:wait"})
+    assert app.stuck_notices(set(), data)[0] == [("critical", "排程卡住", line)]
+    assert app.stuck_notices({"3019:wait"}, data)[0] == []

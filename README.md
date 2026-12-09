@@ -75,6 +75,12 @@ blogs (NVIDIA, DeepMind, OpenAI, Hugging Face) and robotics outlets (The Robot R
 names something big (GR00T, world models, humanoids, model releases...), and Hacker News stories over 300 points that
 announce a release. Fetched at most hourly into `~/.cache/argus/feeds.json`; a source that fails keeps its last items.
 
+Stuck jobs: the next job of an idle jobq lane that has waited 10 minutes or more on RAM, GPU memory, the GPU lock or
+the mount, or a job that failed for lack of memory (the training's resource preflight, CUDA out of memory, the memory
+cap) in the last 12 hours while jobs after it are blocked, is a red line at the top of 需要你處理 that says why, for
+how long, what it blocks and which processes hold the GPU; the headline opens with 排程卡住 and one critical desktop
+notice (it stays on screen) is sent per job.
+
 Temperatures (nvidia-smi and /sys/class/hwmon): the GPU within 5 °C of where it slows itself down, the CPU
 package within 5 °C of its critical temperature, or an SSD past its own warning temperature puts a red line at the
 top of 需要你處理, opens the headline with 溫度警報 and sends one critical desktop notice. When a session starts waiting for the owner or finishes while the board is not the active window, a card also

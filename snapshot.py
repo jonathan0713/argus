@@ -253,6 +253,80 @@ def temperatures(hwmon: Path = HWMON, smi: str | None = None) -> list[dict]:
     return out
 
 
+STUCK_MINUTES = 10      # a job held back by the machine this long is an alert, not a wait
+STUCK_HOURS = 12        # a failure for lack of memory older than this is history
+RESOURCE_WAIT = re.compile(r"^(RAM:|GPU:|.* held by another run$|.* not mounted$)")
+RESOURCE_FAIL = re.compile(r"resource preflight failed[^\n]*|CUDA out of memory[^\n]{0,80}|killed by memory cap")
+
+
+def gpu_holders(proc: Path = Path("/proc")) -> list[dict]:
+    """Who holds GPU memory now: pid, a short command, GB, and the jobq job it belongs to ("" outside jobq)."""
+    out = []
+    for line in run("nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid, cmd, unit = parts[0], "", ""
+        try:
+            argv = (proc / pid / "cmdline").read_bytes().split(b"\0")
+            cmd = " ".join(Path(a.decode(errors="replace")).name if i == 0 else a.decode(errors="replace")
+                           for i, a in enumerate(argv[:5]) if a)[:70]
+            env = (proc / pid / "environ").read_bytes().split(b"\0")
+            unit = next((e.decode().split("=", 1)[1] for e in env if e.startswith(b"JOBQ_UNIT=")), "")
+        except OSError:
+            pass
+        m = re.match(r"jobq-(\d+)-", unit)
+        out.append({"pid": int(pid), "cmd": cmd, "gb": round(int(parts[1]) / 1024, 1), "job": m.group(1) if m else ""})
+    return sorted(out, key=lambda h: -h["gb"])
+
+
+def failure_cause(qdir: Path, job: dict) -> str:
+    """The resource line in a failed job's log (the training's preflight, CUDA out of memory), or ""."""
+    if "memory cap" in (job.get("reason") or ""):
+        return job["reason"]
+    try:
+        with open(qdir / "logs" / f"{job['id']}.log", "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            tail = f.read().decode(errors="replace")
+    except OSError:
+        return ""
+    hits = RESOURCE_FAIL.findall(tail)
+    return hits[-1].strip() if hits else ""
+
+
+def stuck_rows(jobs: list[dict], qdir: Path, now: float, holders=None) -> list[dict]:
+    """Jobs the machine holds back (owner, 2026-12-10: a training sat 74 min behind the GPU gate, then failed its own
+    preflight and blocked its evaluations until morning):
+    - wait: the next job of an idle lane has waited STUCK_MINUTES or more on RAM, GPU, the GPU lock or the mount;
+    - failed: a job failed for lack of memory in the last STUCK_HOURS and jobs after it are blocked by it.
+    Each says why, for how long, what it blocks, and who holds the GPU when the GPU is the reason."""
+    busy = {j["lane"] for j in jobs if j["state"] == "running"}
+    blocked = {}
+    for j in jobs:
+        if j["state"] == "blocked" and j.get("blocked_by"):
+            blocked.setdefault(j["blocked_by"], []).append(j["id"])
+    out = []
+    for j in jobs:
+        why = j.get("wait_reason") or ""
+        if (j["state"] == "queued" and j["lane"] not in busy and RESOURCE_WAIT.match(why)
+                and j.get("waiting_since") and now - j["waiting_since"] >= STUCK_MINUTES * 60):
+            out.append({"id": j["id"], "name": j["name"], "kind": "wait", "why": why,
+                        "minutes": round((now - j["waiting_since"]) / 60), "blocks": [], "session": j.get("session", "")})
+        elif (j["state"] == "failed" and j["id"] in blocked and j.get("ended")
+              and now - j["ended"] < STUCK_HOURS * 3600):
+            cause = failure_cause(qdir, j)
+            if cause:
+                out.append({"id": j["id"], "name": j["name"], "kind": "failed", "why": cause,
+                            "minutes": round((now - j["ended"]) / 60), "blocks": blocked[j["id"]],
+                            "session": j.get("session", "")})
+    if any(r["why"].startswith("GPU") or "GPU" in r["why"] or "held by" in r["why"] for r in out):
+        hold = gpu_holders() if holders is None else holders
+        for r in out:
+            r["holders"] = hold
+    return out
+
+
 def ram_free_gb() -> float | None:
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemAvailable:"):
@@ -564,10 +638,12 @@ def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, sl
                            desktop_ids())
     claimed = frozenset((r["project"], b) for r in sessions for b in r["branches"])
     summary.update({f"sessions_{lv}": sum(r["level"] == lv for r in sessions) for lv in LEVEL_ORDER})
+    stuck = stuck_rows(jobs, qdir, now)
     temps = temperatures()
     summary["gpu_c"] = next((t["c"] for t in temps if t["name"] == "GPU"), None)
     summary["hot"] = sum(t["hot"] for t in temps)
-    return {"summary": [summary], "temps": temps, "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
+    summary["stuck"] = len(stuck)
+    return {"summary": [summary], "temps": temps, "stuck": stuck, "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
             "lines": lines, "sessions": sessions,
             "attention": attention_rows(jobs, prs, branches, decisions, now, claimed)}
 
