@@ -72,3 +72,11 @@ def test_the_cache_is_used_for_an_hour_and_keeps_good_items_when_a_fetch_fails(t
     after = feeds.load(1000 + 3700, cache, down)
     assert after["news"] == [{"title": "n"}] and after["papers"] == [{"title": "p"}]   # last good items kept
     assert feeds.stale(after, 3700 + 1000 + 601)                                  # a failure retries in 10 minutes
+
+
+def test_a_new_scholar_key_is_used_without_waiting_for_the_hour(monkeypatch):
+    fresh = {"news": [], "scholar": False, "errors": {}, "fetched": 1000}
+    monkeypatch.setattr(feeds, "scholar_key", lambda: "")
+    assert not feeds.stale(fresh, 1100)
+    monkeypatch.setattr(feeds, "scholar_key", lambda: "k")
+    assert feeds.stale(fresh, 1100)

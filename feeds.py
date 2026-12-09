@@ -201,8 +201,10 @@ def cached(cache: Path = CACHE) -> dict:
 
 
 def stale(feeds: dict, now: float) -> bool:
+    """Time to fetch again: an hour on (ten minutes after a failure), or a Scholar Inbox key the last fetch lacked."""
     age = now - feeds.get("fetched", 0)
-    return "news" not in feeds or age >= (RETRY_SECONDS if feeds.get("errors") else REFRESH_SECONDS)
+    return ("news" not in feeds or age >= (RETRY_SECONDS if feeds.get("errors") else REFRESH_SECONDS)
+            or (not feeds.get("scholar") and bool(scholar_key())))
 
 
 def load(now: float, cache: Path = CACHE, fetcher=fetch) -> dict:
