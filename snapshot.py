@@ -52,6 +52,9 @@ def load_tools(tools_dir: str | Path) -> None:
     jobq, kb = _jobq, _kb
 
 
+AGENT_STATE = Path(os.environ.get("AGENT_BOARD_STATE", Path.home() / ".local" / "state" / "agent-board"))
+TRANSCRIPTS = Path.home() / ".claude" / "projects"
+SESSION_HOURS = 24          # a session shows while it had an event this recent, or while it has jobs running or queued
 STATUS_ZH = "docs/STATUS.zh-TW.md"
 JOBS_SHOWN = 40
 USAGE_DAYS = 14
@@ -87,7 +90,7 @@ def job_rows(jobs: list[dict], now: float) -> list[dict]:
         minutes = round((end - j["started"]) / 60) if j.get("started") and end else None
         rows.append({"id": j["id"], "name": j["name"], "state": j["state"], "lane": j["lane"],
                      "started": stamp(j.get("started")), "minutes": minutes, "reason": j.get("reason") or "",
-                     "after": ",".join(j.get("after") or [])})
+                     "after": ",".join(j.get("after") or []), "session": j.get("session") or ""})
     return rows
 
 
@@ -104,6 +107,7 @@ def schedule_rows(jobs: list[dict], now: float) -> list[dict]:
                      "progress": f"{e['progress'][0]}/{e['progress'][1]}" if e["progress"] else "",
                      "start": stamp(e["start"]), "end": stamp(e["end"]),
                      "minutes": round(e["minutes"]) if e["minutes"] is not None else None, "basis": e["basis"],
+                     "session": j.get("session") or "",
                      "_order": (e["start"] is None, e["start"] or 0, int(j["id"]))})
     rows.sort(key=lambda r: r.pop("_order"))
     return rows
@@ -205,13 +209,150 @@ def ram_free_gb() -> float | None:
     return None
 
 
+# ---------------------------------------------------------------- agent sessions
+
+_facts_cache: dict[str, tuple[int, dict]] = {}
+
+
+def transcript_facts(path: str | Path) -> dict:
+    """The session's title and its latest git branch and cwd, from the end of its transcript (cached by size)."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {}
+    hit = _facts_cache.get(str(path))
+    if hit and hit[0] == size:
+        return hit[1]
+    facts: dict = {}
+    with open(path, "rb") as fh:
+        fh.seek(max(0, size - 512 * 1024))
+        for raw in fh.read().splitlines():
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            kind = d.get("type")
+            if kind == "custom-title" and d.get("customTitle"):
+                facts["title"] = d["customTitle"]
+            elif kind == "last-prompt" and d.get("lastPrompt"):
+                facts["prompt"] = d["lastPrompt"]
+            if d.get("gitBranch"):
+                facts["branch"] = d["gitBranch"]
+            if d.get("cwd"):
+                facts["cwd"] = d["cwd"]
+    _facts_cache[str(path)] = (size, facts)
+    return facts
+
+
+def find_transcript(sid: str) -> str:
+    hits = list(TRANSCRIPTS.glob(f"*/{sid}.jsonl")) if TRANSCRIPTS.is_dir() else []
+    return str(hits[0]) if hits else ""
+
+
+def load_sessions(state_dir: Path) -> dict[str, dict]:
+    out = {}
+    for path in (state_dir / "sessions").glob("*.json"):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if row.get("session_id"):
+            out[row["session_id"]] = row
+    return out
+
+
+def load_dismissed(state_dir: Path) -> dict[str, float]:
+    try:
+        return {k: float(v) for k, v in json.loads((state_dir / "dismissed.json").read_text()).items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def dismiss(state_dir: Path, sid: str, now: float) -> None:
+    """The owner stops following a session until something new happens in it (a later event shows it again)."""
+    marks = load_dismissed(state_dir)
+    marks = {k: v for k, v in marks.items() if now - v < 30 * 86400} | {sid: now}
+    state_dir.mkdir(parents=True, exist_ok=True)
+    tmp = state_dir / "dismissed.json.tmp"
+    tmp.write_text(json.dumps(marks))
+    os.replace(tmp, state_dir / "dismissed.json")
+
+
+def project_of(cwd: str, projects: list[dict]) -> str:
+    """The configured project whose folder holds cwd (worktrees under .claude/worktrees count), longest match."""
+    best = ""
+    for p in projects:
+        root = str(p["path"]).rstrip("/")
+        if (cwd == root or cwd.startswith(root + "/")) and len(root) > len(best.split("\0")[0]):
+            best = root + "\0" + p["name"]
+    return best.split("\0")[1] if best else (Path(cwd).name if cwd else "")
+
+
+LEVEL_ORDER = {"error": 0, "attention": 1, "done": 2, "running": 3, "idle": 4}
+
+
+def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dict], projects: list[dict],
+                 dismissed: dict[str, float], now: float) -> list[dict]:
+    """One row per session worth showing: what state it is in (level: error, attention, done, running, idle), the jobs
+    it queued that run, wait or failed, and its branch when that branch is not pushed. Sessions known only from jobq
+    (queued before the hook existed) show while they have jobs running, queued, or failed in the last day."""
+    by_session: dict[str, list[dict]] = {}
+    for j in jobs:
+        if j.get("session"):
+            by_session.setdefault(j["session"], []).append(j)
+    rows = []
+    for sid in set(sessions) | set(by_session):
+        st = sessions.get(sid, {})
+        mine = by_session.get(sid, [])
+        active = [j for j in mine if j["state"] in ("running", "queued")]
+        failed = [j for j in mine if j["state"] == "failed" and now - (j.get("ended") or 0) < 86400]
+        facts = transcript_facts(st.get("transcript") or find_transcript(sid))
+        cwd = st.get("cwd") or facts.get("cwd") or next((j.get("cwd") for j in mine if j.get("cwd")), "")
+        project = project_of(cwd, projects)
+        branch = facts.get("branch", "")
+        unpushed = [b["branch"] for b in branches
+                    if b["flag"] == "push" and b["branch"] == branch and b.get("project", "") == project]
+        state = st.get("state", "")
+        last = max([st.get("at") or 0] + [j.get("ended") or 0 for j in failed])
+        seen = dismissed.get(sid, 0)
+        new_failures = [j for j in failed if (j.get("ended") or 0) > seen]
+        if new_failures:
+            level = "error"
+        elif state == "needs_you":
+            level = "attention"
+        elif state == "done":
+            level = "done"
+        elif state == "running" or active:
+            level = "running"
+        else:
+            level = "idle"
+        recent = now - last < SESSION_HOURS * 3600
+        if level == "idle" and not active:
+            continue
+        if state == "ended" and not active and not new_failures:
+            continue
+        if not (recent or active) or (last <= seen and not active):
+            continue
+        rows.append({"id": sid, "title": facts.get("title") or facts.get("prompt") or sid[:8], "project": project,
+                     "state": state, "level": level, "since": st.get("since") or last, "at": last,
+                     "asks": st.get("asks", ""), "turn_started": st.get("turn_started"),
+                     "jobs": [{"id": j["id"], "name": j["name"], "state": j["state"]} for j in active],
+                     "failed": [{"id": j["id"], "name": j["name"], "reason": j.get("reason") or ""} for j in failed],
+                     "branches": unpushed, "branch": branch, "cwd": cwd})
+    rows.sort(key=lambda r: (LEVEL_ORDER[r["level"]], -r["at"]))
+    return rows
+
+
 # ---------------------------------------------------------------- what needs the owner
 
 def attention_rows(jobs: list[dict], prs: list[dict], branches: list[dict], decisions: list[dict],
-                   now: float) -> list[dict]:
+                   now: float, claimed_branches: frozenset = frozenset()) -> list[dict]:
+    """What needs the owner and belongs to no session: a failed job queued by a session, and a branch a session
+    works on, are shown in that session's card (session_rows) instead."""
     rows = []
     for j in reversed(jobs):
-        if j["state"] == "failed" and now - (j.get("ended") or 0) < 86400:
+        if j["state"] == "failed" and now - (j.get("ended") or 0) < 86400 and not j.get("session"):
             rows.append({"kind": "failed_job", "what": f"jobq {j['id']} {j['name']}", "detail": j.get("reason") or "",
                          "url": ""})
     for p in prs:
@@ -219,7 +360,7 @@ def attention_rows(jobs: list[dict], prs: list[dict], branches: list[dict], deci
             rows.append({"kind": "stale_pr", "what": f"#{p['number']} {p['title']}",
                          "detail": f"{p['age_days']:.0f} d", "url": p["url"], "project": p.get("project", "")})
     for b in branches:
-        if b["flag"] == "push":
+        if b["flag"] == "push" and (b.get("project", ""), b["branch"]) not in claimed_branches:
             rows.append({"kind": "unpushed", "what": b["branch"], "detail": f"{b['ahead']} commits", "url": "",
                          "project": b.get("project", "")})
     for d in decisions:
@@ -227,7 +368,8 @@ def attention_rows(jobs: list[dict], prs: list[dict], branches: list[dict], deci
     return rows
 
 
-def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, slow: dict | None = None) -> dict:
+def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, slow: dict | None = None,
+             state_dir: Path = AGENT_STATE) -> dict:
     """`projects` as load_config gives them (a bare path means one project that keeps a STATUS). `slow` carries the
     branch and PR rows of an earlier snapshot, for a caller that refreshes every minute and asks git and GitHub less
     often."""
@@ -284,8 +426,12 @@ def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, sl
         "away": (Path.home() / ".claude" / "away").exists(),
         **disk(mount),
     }
+    sessions = session_rows(load_sessions(state_dir), jobs, branches, projects, load_dismissed(state_dir), now)
+    claimed = frozenset((r["project"], b) for r in sessions for b in r["branches"])
+    summary.update({f"sessions_{lv}": sum(r["level"] == lv for r in sessions) for lv in LEVEL_ORDER})
     return {"summary": [summary], "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
-            "lines": lines, "attention": attention_rows(jobs, prs, branches, decisions, now)}
+            "lines": lines, "sessions": sessions,
+            "attention": attention_rows(jobs, prs, branches, decisions, now, claimed)}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -185,7 +185,7 @@ def test_app_departures_and_attention_counts():
         ("02:00", "8", "eval-a", "20 分鐘", "排工作時申報", False), ("", "9", "retry", "", "前一個工作失敗，不會執行", True)]
     assert "預計 02:00 開始，02:20 結束" in rows[0]["tip"] and "開始時間還算不出來" in rows[1]["tip"]
     attention = [{"kind": "decision"}, {"kind": "failed_job"}, {"kind": "decision"}, {"kind": "unpushed"}]
-    assert app.attention_counts({"attention": attention}) == [("工作失敗", 1, "bad"), ("未推送", 1, "warn"), ("待你決定", 2, "info")]
+    assert app.attention_counts({"attention": attention}) == [("工作失敗", 1, "bad"), ("未推送", 1, "warn"), ("待你決定", 2, "muted")]
 
 
 def test_app_speaks_in_plain_lengths_days_and_one_headline():

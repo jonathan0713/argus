@@ -36,6 +36,26 @@ Every 30 seconds in a background thread (branches and PRs every 5 minutes): jobq
 project, STATUS for projects that keep one, `df`, `nvidia-smi`, `/proc/meminfo`. The board keeps no registry of its
 own. `snapshot.py --out <file>` writes the same data as JSON.
 
+## Agent sessions
+
+`hooks/agent_event.py` is a Claude Code hook that writes where each session stands to
+`~/.local/state/agent-board/sessions/<id>.json` (running, needs_you, done, idle, ended). It prints nothing, so nothing
+reaches the model's context, always exits 0, and takes about 20 ms. `python3 hooks/install.py` shows the entries it
+would add to `~/.claude/settings.json`; `--apply` backs the file up and adds them as separate matcher groups beside the
+owner's hooks; `--remove` takes them out again.
+
+In 需要你處理 each recent session is a card, worst first: red when a job it queued failed (jobq's `session` field
+says who queued what), yellow when it waits for the owner (a permission, a question, a plan), blue when its turn is
+done, grey while it runs. The card lists its running and queued jobs, its failures (a click opens the log) and its
+branch when the branch is over a day unpushed. Hovering a card outlines its jobs on the left, and hovering a job
+outlines its session. × stops following a session (`dismissed.json` in the same folder, the one thing the board
+writes); the next event in that session brings it back. Failed jobs and branches that belong to no session stay under
+其他 with STATUS's decisions.
+
+The app reads again within a second when a hook writes, and sends a desktop notice when a session starts waiting for
+the owner, or finishes a turn that ran at least 3 minutes (`BOARD_NOTIFY=` turns notices off). Failed jobs are not
+announced here: jobq already does.
+
 ## The look
 
 Airport conventions, the way Flighty treats a flight: the running job is a route from its start to its expected end

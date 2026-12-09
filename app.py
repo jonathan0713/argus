@@ -21,6 +21,7 @@ import argparse
 import html
 import os
 import signal
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -31,6 +32,7 @@ sys.path.insert(0, str(HERE))
 import snapshot as sn  # noqa: E402
 
 REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
+DONE_NOTIFY_MINUTES = 3     # a finished turn is announced only when it ran at least this long
 APP_ID = "workbench-board"
 LEGACY_ID = "lab-board"          # the launcher and settings of the board before it left the lab repo
 TITLE = ["工作站看板"]             # from the config's "title"
@@ -38,7 +40,10 @@ TITLE = ["工作站看板"]             # from the config's "title"
 STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執行中", "warn"), "queued": ("排隊中", ""),
          "cancelled": ("已取消", ""), "blocked": ("被擋住", "bad")}
 KIND = {"failed_job": ("工作失敗", "bad"), "stale_pr": ("PR 待合併", "warn"), "unpushed": ("未推送", "warn"),
-        "decision": ("待你決定", "info")}
+        "decision": ("待你決定", "muted")}
+LEVEL = {"error": ("出錯", "bad"), "attention": ("等你介入", "warn"), "done": ("完成", "info"), "running": ("執行中", "muted"),
+         "idle": ("閒置", "muted")}
+ASKS = {"AskUserQuestion": "在等你回答問題", "ExitPlanMode": "在等你核准計畫"}
 FLAG = {"push": "超過一天未推送", "merge": "超過兩天未合併"}
 STATUS_WORD = {"on_time": ("準時", "ok"), "late": ("已超時", "bad"), "unknown": ("沒有估計", "muted"), "idle": ("空閒", "muted")}
 
@@ -91,7 +96,8 @@ def headline(data: dict, now: float) -> str:
         first = f"目前沒有工作在跑，但有 {s['queued']} 個在排隊（在等資源或等前一步）。"
     else:
         first = "佇列是空的，GPU 現在可以用。"
-    needs = [f"{n} 個{label}" for label, n, _ in attention_counts(data) if label != "待你決定"]
+    needs = [f"{n} 個{' ' if label[:1].isascii() else ''}{label}" for label, n, _ in attention_counts(data)
+             if label != "待你決定"]
     decisions = sum(r["kind"] == "decision" for r in data["attention"])
     second = ("需要你看的：" + "、".join(needs) + "。") if needs else "沒有需要你馬上處理的事。"
     if decisions:
@@ -133,7 +139,7 @@ def now_view(data: dict, now: float) -> dict:
     if not running:
         idle = "沒有工作在跑，但有工作在排隊（等資源或等前一步）" if s["queued"] else "佇列是空的，沒有工作在跑"
         return {"running": False, "title": "現在", "name": idle, "eta": "", "elapsed": "", "progress": None, "basis": "",
-                "id": "", "start": "", "end": "", "fraction": None, "remaining": "", "status": "idle"}
+                "id": "", "start": "", "end": "", "fraction": None, "remaining": "", "status": "idle", "session": ""}
     r = running[0]
     started = epoch(r["start"]) or now
     end = epoch(r["end"])
@@ -153,7 +159,8 @@ def now_view(data: dict, now: float) -> dict:
             "elapsed": "已跑 " + span(max(0.0, (now - started) / 60)), "progress": done_total,
             "basis": "估計依據：" + basis_text(r["basis"]) + (f"（全程約 {span(r['minutes'])}）" if r["minutes"] is not None else ""),
             "start": hhmm(r["start"]), "end": hhmm(r["end"]) or (time.strftime("%H:%M", time.localtime(planned)) if planned else ""),
-            "fraction": None if fraction is None else min(1.0, max(0.0, fraction)), "remaining": remaining, "status": status}
+            "fraction": None if fraction is None else min(1.0, max(0.0, fraction)), "remaining": remaining, "status": status,
+            "session": r.get("session", "")}
 
 
 def queue_line(data: dict, now: float) -> str:
@@ -176,16 +183,64 @@ def bar_text(data: dict, now: float) -> str:
 
 def departures(data: dict) -> list[dict]:
     """The queue as a departures list: when each waiting job should start, how long it takes, on what basis."""
-    return [{"time": hhmm(r["start"]), "id": r["id"], "name": r["name"], "length": span(r["minutes"]),
+    return [{"time": hhmm(r["start"]), "id": r["id"], "name": r["name"], "length": span(r["minutes"]), "session": r.get("session", ""),
              "note": basis_text(r["basis"]), "blocked": r["basis"] == "waits on a failed job",
              "tip": f"#{r['id']}　{r['name']}\n" + (f"預計 {hhmm(r['start'])} 開始" if r["start"] else "開始時間還算不出來")
                     + (f"，{hhmm(r['end'])} 結束" if r["end"] else "") + f"\n估計依據：{basis_text(r['basis'])}\n點兩下開啟這個工作的 log"}
             for r in data["schedule"] if r["state"] == "queued"]
 
 
+def ago(ts: float | None, now: float) -> str:
+    if not ts:
+        return ""
+    m = (now - ts) / 60
+    return "剛剛" if m < 1 else f"{span(m)}前"
+
+
+def session_lines(r: dict) -> list[tuple[str, str, str]]:
+    """The lines under a session card's title: (text, tone, job id to link to its log or "")."""
+    out = []
+    if r["level"] == "attention":
+        asks = r.get("asks") or ""
+        out.append((ASKS.get(asks) or ("在等你核准 " + asks if asks else "在等你"), "warn", ""))
+    for j in r["failed"]:
+        out.append((f"#{j['id']} {j['name']} 失敗" + (f"：{j['reason']}" if j["reason"] else ""), "bad", j["id"]))
+    if r["jobs"]:
+        words = "、".join(f"#{j['id']} {STATE.get(j['state'], (j['state'],))[0]}" for j in r["jobs"][:6])
+        more = f" 等 {len(r['jobs'])} 個" if len(r["jobs"]) > 6 else ""
+        out.append((f"工作 {words}{more}", "sub", ""))
+    for b in r["branches"]:
+        out.append((f"分支 {b} 超過一天未推送", "warn", ""))
+    return out
+
+
+def notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str, str, str]]:
+    """Desktop notices for sessions that just changed level: (urgency, summary, body). Nothing on the first read.
+    A failed job is not announced here: jobq already sends its own notice when a job ends for good."""
+    if prev is None:
+        return []
+    out = []
+    for r in sessions:
+        old, level = prev.get(r["id"]), r["level"]
+        if level == old:
+            continue
+        where = f"{r['project']}　" if r["project"] else ""
+        if level == "attention":
+            out.append(("normal", "需要你介入", where + r["title"]))
+        elif level == "done" and old != "done":
+            ran = (r["since"] - r["turn_started"]) / 60 if r.get("turn_started") else 0
+            if ran >= DONE_NOTIFY_MINUTES:
+                out.append(("low", "完成了", f"{where}{r['title']}（跑了 {span(ran)}）"))
+    return out
+
+
 def attention_counts(data: dict) -> list[tuple[str, int, str]]:
     """(label, how many, tone) per kind of thing that needs the owner, in a fixed order, zero counts left out."""
     out = []
+    for level in ("error", "attention", "done"):
+        n = sum(r["level"] == level for r in data.get("sessions", []))
+        if n:
+            out.append((f"session {LEVEL[level][0]}", n, LEVEL[level][1]))
     for kind, (label, tone) in KIND.items():
         n = sum(r["kind"] == kind for r in data["attention"])
         if n:
@@ -310,6 +365,12 @@ QLabel#jobname {{ font-size: {px(30)}px; font-weight: 700; }}
 QLabel#time {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; }}
 QLabel#eta {{ font-family: {MONO}; font-size: {px(50)}px; font-weight: 700; color: {C['amber']}; }}
 QLabel#num {{ font-family: {MONO}; font-size: {px(30)}px; font-weight: 700; }}
+QLabel#stitle {{ font-size: {px(17)}px; font-weight: 700; }}
+QFrame#session {{ background: {C['raised']}; border-radius: 10px; border: 2px solid transparent; }}
+QFrame#session[lit="true"] {{ border: 2px solid {C['text']}; }}
+QFrame#session QWidget {{ background: transparent; }}
+QToolButton#dismiss {{ background: transparent; color: {C['faint']}; border: none; font-size: {px(18)}px; padding: 0 4px; }}
+QToolButton#dismiss:hover {{ color: {C['text']}; }}
 QPushButton#tab {{ background: transparent; color: {C['sub']}; border: none; border-radius: 9px; padding: 7px 16px; font-weight: 600; font-size: {px(16)}px; }}
 QPushButton#tab:hover {{ color: {C['text']}; }}
 QPushButton#tab:checked {{ background: {C['raised']}; color: {C['text']}; }}
@@ -454,9 +515,12 @@ def run_app(a) -> int:
             p.end()
 
     class Hero(QtWidgets.QFrame):
+        hovered = QtCore.pyqtSignal(str)
+
         def __init__(self):
             super().__init__()
             self.setObjectName("card")
+            self.session = ""
             box = QtWidgets.QVBoxLayout(self)
             box.setContentsMargins(26, 22, 26, 22)
             box.setSpacing(6)
@@ -499,8 +563,18 @@ def run_app(a) -> int:
             box.addLayout(facts)
             box.addWidget(self.last)
 
+        def enterEvent(self, _e):
+            self.hovered.emit(self.session)
+
+        def leaveEvent(self, _e):
+            self.hovered.emit("")
+
+        def set_lit(self, on):
+            self.setStyleSheet(f"QFrame#card {{ border: 2px solid {C['text'] if on else 'transparent'}; }}")
+
         def show_data(self, data, now):
             v = now_view(data, now)
+            self.session = v["session"]
             word, tone = STATUS_WORD[v["status"]]
             self.pill.set(word, tone)
             self.kicker.setText(f"現在在跑　#{v['id']}" if v["running"] else "現在")
@@ -527,11 +601,26 @@ def run_app(a) -> int:
     class Departures(QtWidgets.QWidget):
         """The waiting jobs as a departures list, painted: time, a connector, the name, how long it takes."""
         opened = QtCore.pyqtSignal(str)
+        hovered = QtCore.pyqtSignal(str)
 
         def __init__(self):
             super().__init__()
             self.rows = []
+            self.lit = set()
             self.ROW = px(62)
+            self.setMouseTracking(True)
+
+        def set_lit(self, ids):
+            if set(ids) != self.lit:
+                self.lit = set(ids)
+                self.update()
+
+        def mouseMoveEvent(self, e):
+            row = self.row_at(e.pos())
+            self.hovered.emit(row["session"] if row else "")
+
+        def leaveEvent(self, _e):
+            self.hovered.emit("")
 
         def show_rows(self, rows):
             self.rows = rows
@@ -565,15 +654,20 @@ def run_app(a) -> int:
             name_font.setPixelSize(px(17))
             small = QtGui.QFont(self.font())
             small.setPixelSize(px(14))
-            w, tx, cx, nx = self.width(), px(78), px(100), px(124)   # time column width, connector x, name x
+            pad = px(10)                                            # room for the outline a hovered session draws
+            w, tx, cx, nx = self.width() - pad, px(78), pad + px(100), pad + px(124)   # time width, connector x, name x
             if not self.rows:
                 p.setPen(QtGui.QColor(C["sub"]))
                 p.drawText(QtCore.QRectF(0, 0, w, self.ROW), Qt.AlignVCenter | Qt.AlignLeft, "沒有排隊中的工作。")
             for i, r in enumerate(self.rows):
                 top, mid = i * self.ROW, i * self.ROW + self.ROW / 2
+                if r["id"] in self.lit:
+                    p.setPen(QtGui.QPen(QtGui.QColor(C["text"]), 1.5))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRoundedRect(QtCore.QRectF(1, top + 3, self.width() - 2, self.ROW - 6), 8, 8)
                 p.setFont(mono)
                 p.setPen(QtGui.QColor(C["amber"] if r["time"] else C["faint"]))
-                p.drawText(QtCore.QRectF(0, top, tx, self.ROW), Qt.AlignVCenter | Qt.AlignLeft, r["time"] or "--:--")
+                p.drawText(QtCore.QRectF(pad, top, tx, self.ROW), Qt.AlignVCenter | Qt.AlignLeft, r["time"] or "--:--")
                 p.setPen(QtGui.QPen(QtGui.QColor(C["line"]), 2))
                 if i > 0:
                     p.drawLine(QtCore.QPointF(cx, top), QtCore.QPointF(cx, mid - 8))
@@ -710,6 +804,62 @@ def run_app(a) -> int:
         def mouseDoubleClickEvent(self, _e):
             self.opened.emit()
 
+    class SessionCard(QtWidgets.QFrame):
+        """One session in 需要你處理: a dot in its level's colour, the title, where it stands, and its jobs, failures and
+        branch. Hovering it lights the jobs it queued; × stops following it until it has news."""
+        hovered = QtCore.pyqtSignal(str)
+        dismissed = QtCore.pyqtSignal(str)
+
+        def __init__(self, r, now, many_projects):
+            super().__init__()
+            self.setObjectName("session")
+            self.sid = r["id"]
+            self.job_ids = {j["id"] for j in r["jobs"]} | {j["id"] for j in r["failed"]}
+            word, tone = LEVEL[r["level"]]
+            color = C[tone] if r["level"] != "running" else C["sub"]
+            box = QtWidgets.QVBoxLayout(self)
+            box.setContentsMargins(px(14), px(10), px(8), px(10))
+            box.setSpacing(px(3))
+            head = QtWidgets.QHBoxLayout()
+            head.setSpacing(8)
+            title = text(f'<span style="color:{color}">●</span>　{html.escape(r["title"])}', "stitle", wrap=True)
+            title.setTextFormat(Qt.RichText)
+            head.addWidget(title, 1)
+            close = QtWidgets.QToolButton()
+            close.setObjectName("dismiss")
+            close.setText("×")
+            close.setCursor(Qt.PointingHandCursor)
+            close.setToolTip("取消關注：先收起來，這個 session 有新事件時會再出現")
+            close.clicked.connect(lambda: self.dismissed.emit(self.sid))
+            head.addWidget(close, 0, Qt.AlignTop)
+            box.addLayout(head)
+            where = (html.escape(r["project"]) + "　") if many_projects and r["project"] else ""
+            meta = text(f'{where}<span style="color:{color}">{word}</span>　{ago(r["since"], now)}', "faint")
+            meta.setTextFormat(Qt.RichText)
+            box.addWidget(meta)
+            for line, tone_, job_id in session_lines(r):
+                body = html.escape(line)
+                if job_id:
+                    body = f'<a href="{log_url(job_id)}" style="color:{C[tone_]}">{body}</a>'
+                w = text(f'<span style="color:{C[tone_]}">{body}</span>', wrap=True)
+                w.setTextFormat(Qt.RichText)
+                w.setOpenExternalLinks(True)
+                box.addWidget(w)
+            self.setToolTip(f"session {self.sid}\n{r['cwd']}" + (f"\n分支 {r['branch']}" if r["branch"] else "")
+                            + "\n滑鼠停在這裡時，左邊它派的工作會亮框")
+            self.set_lit(False)
+
+        def set_lit(self, on):
+            self.setProperty("lit", "true" if on else "false")
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+        def enterEvent(self, _e):
+            self.hovered.emit(self.sid)
+
+        def leaveEvent(self, _e):
+            self.hovered.emit("")
+
     class Window(QtWidgets.QWidget):
         request = QtCore.pyqtSignal()
 
@@ -717,6 +867,8 @@ def run_app(a) -> int:
             super().__init__()
             self.setWindowTitle(TITLE[0])
             self.data = None
+            self.levels = None          # session id -> level at the last read, for the desktop notices
+            self.cards = []
             self.settings = settings
             self.keep_in_tray = self.settings.value("keep_in_tray", False, type=bool)
             root = QtWidgets.QVBoxLayout(self)
@@ -801,6 +953,7 @@ def run_app(a) -> int:
             left = QtWidgets.QVBoxLayout()
             left.setSpacing(16)
             self.hero = Hero()
+            self.hero.hovered.connect(self.light)
             left.addWidget(self.hero)
             frame, box = card()
             head = QtWidgets.QHBoxLayout()
@@ -811,6 +964,7 @@ def run_app(a) -> int:
             box.addLayout(head)
             self.departures = Departures()
             self.departures.opened.connect(lambda job_id: QtGui.QDesktopServices.openUrl(QtCore.QUrl(log_url(job_id))))
+            self.departures.hovered.connect(self.light)
             scroll = QtWidgets.QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setWidget(self.departures)
@@ -888,13 +1042,43 @@ def run_app(a) -> int:
             pix.fill(Qt.transparent)
             p = QtGui.QPainter(pix)
             p.setRenderHint(QtGui.QPainter.Antialiasing)
-            p.setBrush(QtGui.QColor({"idle": C["sub"], "running": C["amber"], "failed": C["bad"]}[kind]))
+            p.setBrush(QtGui.QColor({"idle": C["sub"], "running": C["amber"], "failed": C["bad"], "attention": C["warn"]}[kind]))
             p.setPen(Qt.NoPen)
             p.drawEllipse(8, 8, 48, 48)
+            if kind == "attention":                 # a session waits for the owner: a hollow centre, unlike a running job
+                p.setBrush(QtGui.QColor(C["bg"]))
+                p.drawEllipse(22, 22, 20, 20)
             p.end()
             return QtGui.QIcon(pix)
 
         # ---- behaviour
+        def light(self, sid):
+            """Outline everything that belongs to one session: its card, its running job, its queued jobs."""
+            jobs = {r["id"] for r in (self.data or {}).get("schedule", []) if sid and r.get("session") == sid}
+            for c in self.cards:
+                c.set_lit(bool(sid) and c.sid == sid)
+            self.hero.set_lit(bool(sid) and self.hero.session == sid)
+            self.departures.set_lit(jobs)
+
+        def dismiss(self, sid):
+            sn.dismiss(sn.AGENT_STATE, sid, time.time())
+            for c in self.cards:
+                if c.sid == sid:
+                    c.hide()
+            self.light("")
+            self.request.emit()
+
+        def notify(self, urgency, summary, body):
+            cmd = os.environ.get("BOARD_NOTIFY", "notify-send")
+            if not cmd or a.snapshot_png:
+                return
+            try:
+                subprocess.Popen([*cmd.split(), f"--app-name={TITLE[0]}", f"--urgency={urgency}",
+                                  "--icon=utilities-system-monitor", summary, body],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
         def go(self, index):
             index = max(0, min(self.pages.count() - 1, index))
             self.pages.setCurrentIndex(index)
@@ -960,6 +1144,18 @@ def run_app(a) -> int:
                 self.chips.addWidget(pill)
             self.chips.addStretch(1)
             clear(self.needs)
+            self.cards = []
+            sessions = data.get("sessions", [])
+            many = data["summary"][0].get("projects", 1) > 1
+            for r in sessions:
+                c = SessionCard(r, now, many)
+                c.hovered.connect(self.light)
+                c.dismissed.connect(self.dismiss)
+                self.cards.append(c)
+                self.needs.addWidget(c)
+            if sessions and data["attention"]:
+                self.needs.addSpacing(6)
+                self.needs.addWidget(text("其他", "caps"))
             for r in data["attention"]:
                 kind, tone = KIND.get(r["kind"], (r["kind"], "muted"))
                 what = html.escape(str(r["what"]))
@@ -977,7 +1173,7 @@ def run_app(a) -> int:
                 row.setOpenExternalLinks(True)
                 row.setToolTip(kind)
                 self.needs.addWidget(row)
-            if not data["attention"]:
+            if not data["attention"] and not sessions:
                 self.needs.addWidget(text("目前沒有需要你處理的事項。", "sub"))
             self.needs.addStretch(1)
             clear(self.stats)
@@ -1001,8 +1197,12 @@ def run_app(a) -> int:
                 self.bars_note.setText(f"今天 {usage[-1]['heavy_hours']} 小時　{len(usage)} 天平均 {mean:.1f} 小時")
             for key, (headers, table_rows, row_tones) in tables(data).items():
                 self.tables[key].show_rows(headers, table_rows, row_tones)
+            for urgency, summary, body in notices(self.levels, sessions):
+                self.notify(urgency, summary, body)
+            self.levels = {r["id"]: r["level"] for r in sessions}
             s = data["summary"][0]
-            kind = "running" if s["running"] else ("failed" if s["failed_24h"] else "idle")
+            kind = ("attention" if s.get("sessions_attention") else "running" if s["running"]
+                    else "failed" if s["failed_24h"] or s.get("sessions_error") else "idle")
             self.tray.setIcon(self.icon(kind))
             self.setWindowIcon(self.icon(kind))
             self.tick()
@@ -1041,11 +1241,22 @@ def run_app(a) -> int:
         window.small.show()
         app.processEvents()
         window.small.grab().save(a.snapshot_png.replace(".png", "-small.png"))
+        if window.data and window.data.get("sessions"):           # and once with the first session lit, as on hover
+            window.light(window.data["sessions"][0]["id"])
+            app.processEvents()
+            window.grab().save(a.snapshot_png.replace(".png", "-lit.png"))
         thread.quit()
         thread.wait()
         return 0
 
     signal.signal(signal.SIGINT, lambda *_: window.quit())      # Ctrl+C in the terminal ends it too
+    (sn.AGENT_STATE / "sessions").mkdir(parents=True, exist_ok=True)
+    soon = QtCore.QTimer()                                       # a session's hook wrote: read again within a second
+    soon.setSingleShot(True)
+    soon.setInterval(700)
+    soon.timeout.connect(window.request.emit)
+    watcher = QtCore.QFileSystemWatcher([str(sn.AGENT_STATE / "sessions")])
+    watcher.directoryChanged.connect(lambda _p: soon.start())
     refresh = QtCore.QTimer()
     refresh.timeout.connect(window.request.emit)
     refresh.start(REFRESH_SECONDS * 1000)
