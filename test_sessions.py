@@ -166,3 +166,4 @@ def test_a_finished_turn_with_work_still_running_is_waiting_not_done(tmp_path):
 def test_the_notice_when_the_work_behind_an_answer_ends():
     import app
     assert app.notices({"s1": "waiting"}, [card("done")]) == [("low", "工作跑完了", "lab　訓練 A")]
+

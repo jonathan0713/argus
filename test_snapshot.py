@@ -185,7 +185,10 @@ def test_app_departures_and_attention_counts():
         ("02:00", "8", "eval-a", "20 分鐘", "排工作時申報", False), ("", "9", "retry", "", "前一個工作失敗，不會執行", True)]
     assert "預計 02:00 開始，02:20 結束" in rows[0]["tip"] and "開始時間還算不出來" in rows[1]["tip"]
     attention = [{"kind": "decision"}, {"kind": "failed_job"}, {"kind": "decision"}, {"kind": "unpushed"}]
-    assert app.attention_counts({"attention": attention}) == [("工作失敗", 1, "bad"), ("未推送", 1, "warn"), ("待你決定", 2, "muted")]
+    assert app.attention_counts({"attention": attention}) == []          # only sessions are counted now
+    sessions = [{"level": "attention"}, {"level": "done"}, {"level": "done"}, {"level": "running"}]
+    assert app.attention_counts({"attention": attention, "sessions": sessions}) == [
+        ("session 等你介入", 1, "warn"), ("session 完成", 2, "info")]
 
 
 def test_app_speaks_in_plain_lengths_days_and_one_headline():
@@ -197,9 +200,9 @@ def test_app_speaks_in_plain_lengths_days_and_one_headline():
     attention = [{"kind": "failed_job"}, {"kind": "unpushed"}, {"kind": "unpushed"}, {"kind": "decision"}]
     busy = {**SNAP, "attention": attention, "summary": [{**SNAP["summary"][0], "queue_ends": "2026-11-22 02:20"}]}
     assert app.headline(busy, now) == ("現在有 1 個工作在跑，後面排了 1 個，預計 明天 02:20 全部跑完。"
-                                       "需要你看的：1 個工作失敗、2 個未推送。另有 1 件事等你決定。")
+                                       "沒有 session 在等你。")
     idle = {**SNAP, "attention": [], "summary": [{**SNAP["summary"][0], "running": 0, "queued": 0}]}
-    assert app.headline(idle, now) == "佇列是空的，GPU 現在可以用。沒有需要你馬上處理的事。"
+    assert app.headline(idle, now) == "佇列是空的，GPU 現在可以用。沒有 session 在等你。"
     done = {"jobs": [{"state": "failed", "started": "2026-11-21 20:00", "minutes": 3, "name": "x"},
                      {"state": "done", "started": "2026-11-21 19:00", "minutes": 75, "name": "train-a"}]}
     assert app.last_done(done) == "上一個完成的工作：train-a（19:00 開始，跑了 1 小時 15 分）"

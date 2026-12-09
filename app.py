@@ -44,6 +44,8 @@ KIND = {"failed_job": ("工作失敗", "bad"), "stale_pr": ("PR 待合併", "war
 LEVEL = {"attention": ("等你介入", "warn"), "done": ("完成", "info"), "waiting": ("有初步回覆，工作還在跑", "info"),
          "running": ("執行中", "muted"),
          "idle": ("閒置", "muted")}
+SEEN: set[tuple] = set()        # (session, level, since) the owner has hovered: its line stops blinking
+BLINK_MS = 650
 ASKS = {"AskUserQuestion": "在等你回答問題", "ExitPlanMode": "在等你核准計畫"}
 FLAG = {"push": "超過一天未推送", "merge": "超過兩天未合併"}
 STATUS_WORD = {"on_time": ("準時", "ok"), "late": ("已超時", "bad"), "unknown": ("沒有估計", "muted"), "idle": ("空閒", "muted")}
@@ -97,12 +99,8 @@ def headline(data: dict, now: float) -> str:
         first = f"目前沒有工作在跑，但有 {s['queued']} 個在排隊（在等資源或等前一步）。"
     else:
         first = "佇列是空的，GPU 現在可以用。"
-    needs = [f"{n} 個{' ' if label[:1].isascii() else ''}{label}" for label, n, _ in attention_counts(data)
-             if label != "待你決定"]
-    decisions = sum(r["kind"] == "decision" for r in data["attention"])
-    second = ("需要你看的：" + "、".join(needs) + "。") if needs else "沒有需要你馬上處理的事。"
-    if decisions:
-        second += f"另有 {decisions} 件事等你決定。"
+    needs = [f"{n} 個{' ' if label[:1].isascii() else ''}{label}" for label, n, _ in attention_counts(data)]
+    second = ("需要你看的：" + "、".join(needs) + "。") if needs else "沒有 session 在等你。"
     return first + second
 
 
@@ -240,16 +238,14 @@ def notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str
 
 
 def attention_counts(data: dict) -> list[tuple[str, int, str]]:
-    """(label, how many, tone) per kind of thing that needs the owner, in a fixed order, zero counts left out."""
+    """(label, how many, tone) per session level that needs the owner, zero counts left out. Unpushed branches,
+    failed jobs and STATUS decisions are not counted here (owner, 2026-12-09: 其他 went unread); their pages and the
+    tiles still show them."""
     out = []
     for level in ("attention", "done"):
         n = sum(r["level"] == level for r in data.get("sessions", []))
         if n:
             out.append((f"session {LEVEL[level][0]}", n, LEVEL[level][1]))
-    for kind, (label, tone) in KIND.items():
-        n = sum(r["kind"] == kind for r in data["attention"])
-        if n:
-            out.append((label, n, tone))
     return out
 
 
@@ -373,7 +369,9 @@ QLabel#num {{ font-family: {MONO}; font-size: {px(30)}px; font-weight: 700; }}
 QLabel#stitle {{ font-size: {px(16)}px; }}
 QFrame#session {{ background: transparent; border-radius: 8px; border: 2px solid transparent; }}
 QFrame#session:hover {{ background: {C['raised']}; }}
-QFrame#session[lit="true"] {{ border: 2px solid {C['text']}; }}
+QFrame#session[ring="lit"] {{ border: 2px solid {C['text']}; }}
+QFrame#session[ring="warn"] {{ border: 2px solid {C['warn']}; }}
+QFrame#session[ring="info"] {{ border: 2px solid {C['info']}; }}
 QFrame#session QWidget {{ background: transparent; }}
 QToolButton#dismiss {{ background: transparent; color: {C['faint']}; border: none; font-size: {px(18)}px; padding: 0 4px; }}
 QToolButton#dismiss:hover {{ color: {C['text']}; }}
@@ -841,6 +839,9 @@ def run_app(a) -> int:
             self.setObjectName("session")
             self.sid = r["id"]
             word, tone = LEVEL[r["level"]]
+            self.lit = False
+            self.blink = {"attention": "warn", "done": "info"}.get(r["level"], "")
+            self.ack = (r["id"], r["level"], r["since"])
             outer = QtWidgets.QVBoxLayout(self)
             outer.setContentsMargins(px(10), px(6), px(6), px(6))
             outer.setSpacing(px(4))
@@ -906,12 +907,23 @@ def run_app(a) -> int:
             else:               # a terminal session: the app has no link to it
                 self.flip()
 
+        def set_ring(self, ring):
+            if self.property("ring") != ring:
+                self.setProperty("ring", ring)
+                self.style().unpolish(self)
+                self.style().polish(self)
+
         def set_lit(self, on):
-            self.setProperty("lit", "true" if on else "false")
-            self.style().unpolish(self)
-            self.style().polish(self)
+            self.lit = on
+            self.set_ring("lit" if on else "")
+
+        def pulse(self, phase):
+            """The blinking outline of a line that waits for the owner (yellow) or is done (blue), until it is seen."""
+            if not self.lit:
+                self.set_ring(self.blink if (self.blink and phase and self.ack not in SEEN) else "")
 
         def enterEvent(self, _e):
+            SEEN.add(self.ack)          # hovering counts as seen: the outline stops until the session's next event
             self.close.setVisible(True)
             self.hovered.emit(self.sid)
 
@@ -929,6 +941,10 @@ def run_app(a) -> int:
             self.levels = None          # session id -> level at the last read, for the desktop notices
             self.cards = []
             self.expanded = set()       # sessions whose details the owner opened, kept across reads
+            self.phase = False
+            self.blinker = QtCore.QTimer(self)
+            self.blinker.timeout.connect(self.blink)
+            self.blinker.start(BLINK_MS)
             self.settings = settings
             self.keep_in_tray = self.settings.value("keep_in_tray", False, type=bool)
             root = QtWidgets.QVBoxLayout(self)
@@ -1112,6 +1128,11 @@ def run_app(a) -> int:
             return QtGui.QIcon(pix)
 
         # ---- behaviour
+        def blink(self):
+            self.phase = not self.phase
+            for c in self.cards:
+                c.pulse(self.phase)
+
         def light(self, sid):
             """Outline everything that belongs to one session: its card, its running job, its queued jobs."""
             jobs = {r["id"] for r in (self.data or {}).get("schedule", []) if sid and r.get("session") == sid}
@@ -1214,28 +1235,8 @@ def run_app(a) -> int:
                 c.dismissed.connect(self.dismiss)
                 self.cards.append(c)
                 self.needs.addWidget(c)
-            if sessions and data["attention"]:
-                self.needs.addSpacing(10)
-                self.needs.addWidget(text("其他", "caps"))
-            for r in data["attention"]:
-                kind, tone = KIND.get(r["kind"], (r["kind"], "muted"))
-                what = html.escape(str(r["what"]))
-                tag = (f'<span style="color:{C["faint"]}">{html.escape(r["project"])}</span>　'
-                       if r.get("project") and data["summary"][0].get("projects", 1) > 1 else "")
-                if str(r.get("url") or "").startswith("https://github.com/"):
-                    what = f'<a href="{html.escape(r["url"])}" style="color:{C["text"]}">{what}</a>'
-                    kind += "：點一下在瀏覽器開啟"
-                elif r["kind"] == "failed_job" and str(r["what"]).split()[1:2]:
-                    what = f'<a href="{log_url(str(r["what"]).split()[1])}" style="color:{C["text"]}">{what}</a>'
-                    kind += "：點一下開啟它的 log"
-                detail = f'　<span style="color:{C["faint"]}">{html.escape(str(r["detail"]))}</span>' if r["detail"] else ""
-                row = text(f'<span style="color:{C[tone]}">●</span>　{tag}{what}{detail}', wrap=True)
-                row.setTextFormat(Qt.RichText)
-                row.setOpenExternalLinks(True)
-                row.setToolTip(kind)
-                self.needs.addWidget(row)
-            if not data["attention"] and not sessions:
-                self.needs.addWidget(text("目前沒有需要你處理的事項。", "sub"))
+            if not sessions:
+                self.needs.addWidget(text("目前沒有 session 需要你處理。", "sub"))
             self.needs.addStretch(1)
             clear(self.stats)
             for i, (name, value, bad) in enumerate(tiles(data)):
@@ -1298,6 +1299,8 @@ def run_app(a) -> int:
         fetcher.fetch()
         window.show()
         app.processEvents()
+        window.phase = False
+        window.blink()                      # the blinking outlines in their lit phase
         window.grab().save(a.snapshot_png)
         window.small.show()
         app.processEvents()

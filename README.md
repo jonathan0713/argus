@@ -56,8 +56,9 @@ the app's own id comes from its records in `~/.config/Claude/claude-code-session
 and the click opens its details instead). ▸ opens a few lines below it with its running and queued jobs (jobq's `session` field says
 who queued what), its failures (a click opens the log) and its branch when the branch is over a day unpushed.
 Hovering a line outlines its jobs on the left, and hovering a job outlines its session. × stops following a session (`dismissed.json` in the same folder, the one thing the board
-writes); the next event in that session brings it back. Failed jobs and branches that belong to no session stay under
-其他 with STATUS's decisions.
+writes); the next event in that session brings it back. A yellow or blue line blinks its outline until the owner hovers it; the session's next event makes it blink
+again. Failed jobs and branches that belong to no session are not listed here (owner, 2026-12-09: 其他 went
+unread); the 工作 and 分支與 PR pages and the tiles still show them.
 
 The app reads again within a second when a hook writes, and sends a desktop notice when a session starts waiting for
 the owner, or finishes a turn that ran at least 3 minutes (`BOARD_NOTIFY=` turns notices off). Failed jobs are not
