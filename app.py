@@ -29,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import feeds  # noqa: E402
 import snapshot as sn  # noqa: E402
 
 REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
@@ -429,6 +430,7 @@ def run_app(a) -> int:
         def __init__(self):
             super().__init__()
             self.slow, self.slow_at = None, 0.0
+            self.feeds = feeds.cached()
 
         @QtCore.pyqtSlot()
         def fetch(self):
@@ -439,7 +441,11 @@ def run_app(a) -> int:
                 if slow is None:
                     self.slow, self.slow_at = {"prs": data["prs"], "branches": data["branches"]}, now
                 data["_ts"] = now
+                data["feeds"] = self.feeds
                 self.fetched.emit(data)
+                if feeds.stale(self.feeds, now) and not a.snapshot_png:   # hourly, after the board has its data
+                    self.feeds = feeds.load(now)
+                    self.fetched.emit({**data, "feeds": self.feeds})
             except Exception as exc:  # noqa: BLE001  the window stays up and says so
                 self.failed.emit(f"{type(exc).__name__}: {exc}")
 
@@ -1073,7 +1079,17 @@ def run_app(a) -> int:
             scroll.setWidgetResizable(True)
             scroll.setWidget(self.departures)
             box.addWidget(scroll, 1)
-            left.addWidget(frame, 1)
+            left.addWidget(frame, 2)
+            frame, box = card()
+            self.reading = QtWidgets.QVBoxLayout()
+            self.reading.setSpacing(px(3))
+            holder = QtWidgets.QWidget()
+            holder.setLayout(self.reading)
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(holder)
+            box.addWidget(scroll, 1)
+            left.addWidget(frame, 3)
             cols.addLayout(left, 5)
 
             right = QtWidgets.QVBoxLayout()
@@ -1154,6 +1170,51 @@ def run_app(a) -> int:
                 p.drawEllipse(22, 22, 20, 20)
             p.end()
             return QtGui.QIcon(pix)
+
+        def show_reading(self, f, now):
+            """Today's Scholar Inbox papers, then the week's big AI and robotics news; each title opens its page."""
+            clear(self.reading)
+
+            def link_row(title, url, note, tip):
+                row = QtWidgets.QHBoxLayout()
+                row.setSpacing(px(10))
+                t = Elided(title)
+                t.setCursor(Qt.PointingHandCursor)
+                t.setToolTip(f"{title}\n{tip}" if tip else title)
+                t.mousePressEvent = lambda _e, u=url: QtGui.QDesktopServices.openUrl(QtCore.QUrl(u))
+                row.addWidget(t, 1)
+                row.addWidget(text(note, "faint"))
+                self.reading.addLayout(row)
+
+            head = QtWidgets.QHBoxLayout()
+            head.addWidget(text("論文　Scholar Inbox", "caps"))
+            head.addStretch(1)
+            self.reading.addLayout(head)
+            errors = f.get("errors") or {}
+            if not f.get("scholar"):
+                self.reading.addWidget(text("還沒設定 API key：在 Scholar Inbox 的 Settings → API & MCP Access 建立，"
+                                            f"存成 {feeds.KEY_FILE}（一行，chmod 600）", "faint", wrap=True))
+            for paper in f.get("papers") or []:
+                rel = f"相關 {paper['relevance']}" if paper.get("relevance") is not None else ""
+                link_row(paper["title"], paper["url"], "　".join(x for x in (paper.get("venue"), rel) if x),
+                         paper.get("date", ""))
+            if f.get("scholar") and not f.get("papers"):
+                self.reading.addWidget(text("讀不到今天的推薦" + (f"（{errors['Scholar Inbox']}）"
+                                                               if "Scholar Inbox" in errors else ""), "faint"))
+            self.reading.addSpacing(px(10))
+            head = QtWidgets.QHBoxLayout()
+            head.addWidget(text("新聞", "caps"))
+            head.addStretch(1)
+            if f.get("fetched"):
+                head.addWidget(text(f"{ago(f['fetched'], now)}更新" + (f"　{len(errors)} 個來源沒讀到" if errors else ""),
+                                    "faint"))
+            self.reading.addLayout(head)
+            for n in f.get("news") or []:
+                day = datetime.fromtimestamp(n["at"]).strftime("%m-%d") if n.get("at") else ""
+                link_row(n["title"], n["url"], f"{n['source']}　{day}", "")
+            if not f.get("news"):
+                self.reading.addWidget(text("這一週沒有抓到大新聞" if f.get("fetched") else "第一次抓取中…", "faint"))
+            self.reading.addStretch(1)
 
         # ---- behaviour
         def blink(self):
@@ -1291,6 +1352,7 @@ def run_app(a) -> int:
             if not sessions:
                 self.needs.addWidget(text("目前沒有 session 需要你處理。", "sub"))
             self.needs.addStretch(1)
+            self.show_reading(data.get("feeds") or {}, now)
             clear(self.stats)
             for i, (name, value, bad) in enumerate(tiles(data)):
                 cell = QtWidgets.QVBoxLayout()
