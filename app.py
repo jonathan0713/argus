@@ -1,17 +1,17 @@
 #!/usr/bin/python3
-"""lab project board: a desktop app (PyQt5) for the owner. What runs now and when it ends, what comes next, what
-needs the owner.
+"""Workbench board: a desktop app (PyQt5) for the owner. What runs now and when it ends, what comes next, what
+needs the owner, across the projects listed in the config (see config.example.json).
 
-    /usr/bin/python3 scripts/board/app.py                 # run it
-    /usr/bin/python3 scripts/board/app.py --install       # a launcher in the app menu and on the desktop
-    /usr/bin/python3 scripts/board/app.py --install --autostart   # and start it at login
-    /usr/bin/python3 scripts/board/app.py --uninstall
+    /usr/bin/python3 app.py                 # run it
+    /usr/bin/python3 app.py --install       # a launcher in the app menu and on the desktop
+    /usr/bin/python3 app.py --install --autostart   # and start it at login
+    /usr/bin/python3 app.py --uninstall
 
 The look follows airport conventions, the way Flighty (Apple Design Award 2023, Interaction) treats a flight: the
 running job is a route from its start time to its expected end with a marker moving along it, a status word says
 whether it is on time, and the queue is a departures list. One accent colour for times; green, red only for status.
 
-It reads the same snapshot as the claude.ai board (`snapshot.py`), in a background thread every 30 seconds; branches
+It reads the snapshot (`snapshot.py`) in a background thread every 30 seconds; branches
 and pull requests, which ask git and GitHub, every 5 minutes. It only reads: no job is started, stopped or changed
 from here. It needs the system Python (PyQt5 comes with it on this machine); no package is installed.
 """
@@ -31,7 +31,9 @@ sys.path.insert(0, str(HERE))
 import snapshot as sn  # noqa: E402
 
 REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
-APP_ID = "lab-board"
+APP_ID = "workbench-board"
+LEGACY_ID = "lab-board"          # the launcher and settings of the board before it left the lab repo
+TITLE = ["工作站看板"]             # from the config's "title"
 
 STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執行中", "warn"), "queued": ("排隊中", ""),
          "cancelled": ("已取消", ""), "blocked": ("被擋住", "bad")}
@@ -204,13 +206,14 @@ def tables(data: dict) -> dict[str, tuple[list[str], list[list], list[str | None
         "jobs": (["#", "名稱", "狀態", "開始", "分", "原因"],
                  [[r["id"], r["name"], STATE.get(r["state"], (r["state"],))[0], (r["started"] or "")[5:], r["minutes"],
                    r["reason"]] for r in data["jobs"]], [tone(r["state"]) for r in data["jobs"]]),
-        "branches": (["分支", "最後 commit", "領先", "狀態", "提醒", "PR"],
-                     [[r["branch"], r["last"], r["ahead"], branch_state(r["state"]), FLAG.get(r["flag"], ""), r["pr"]]
-                      for r in branches], ["warn" if r["flag"] else None for r in branches]),
-        "prs": (["#", "標題", "已開天數", "草稿"],
-                [[r["number"], r["title"], r["age_days"], "是" if r["draft"] else ""] for r in data["prs"]],
-                [None for _ in data["prs"]]),
-        "lines": (["工作線", "負責", "狀態"], [[r["line"], r["owner"], r["state"]] for r in data["lines"]],
+        "branches": (["分支", "最後 commit", "領先", "狀態", "提醒", "PR", "專案"],
+                     [[r["branch"], r["last"], r["ahead"], branch_state(r["state"]), FLAG.get(r["flag"], ""), r["pr"],
+                       r.get("project", "")] for r in branches], ["warn" if r["flag"] else None for r in branches]),
+        "prs": (["#", "標題", "已開天數", "草稿", "專案"],
+                [[r["number"], r["title"], r["age_days"], "是" if r["draft"] else "", r.get("project", "")]
+                 for r in data["prs"]], [None for _ in data["prs"]]),
+        "lines": (["工作線", "負責", "狀態", "專案"],
+                  [[r["line"], r["owner"], r["state"], r.get("project", "")] for r in data["lines"]],
                   [None for _ in data["lines"]]),
     }
 
@@ -219,7 +222,7 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
     s = data["summary"][0]
     return [("24 小時內失敗", s["failed_24h"], s["failed_24h"] > 0), ("24 小時內完成", s["done_24h"], False),
             ("未推送的分支", s["unpushed_branches"], False), ("開啟中的 PR", s["open_prs"], False),
-            ("STATUS 未收進", s["status_pending"], s["status_pending"] > 0),
+            *([("STATUS 未收進", s["status_pending"], s["status_pending"] > 0)] if s.get("status_kept", True) else []),
             ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False)]
 
 
@@ -227,8 +230,8 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
 
 LAUNCHER = """[Desktop Entry]
 Type=Application
-Name=專案看板
-Comment=jobq 排程、進度與需要處理的事項
+Name={title}
+Comment=jobq 排程、各專案的分支與 PR、需要處理的事項
 Exec=/usr/bin/python3 {script}
 Icon=utilities-system-monitor
 Terminal=false
@@ -246,13 +249,23 @@ def launcher_paths(autostart: bool) -> list[Path]:
     return paths
 
 
+def legacy_launchers() -> list[Path]:
+    """The lab board's launchers, which run the copy in the lab checkout."""
+    return [p for p in (Path.home() / ".local/share/applications" / f"{LEGACY_ID}.desktop",
+                        Path.home() / "Desktop" / f"{LEGACY_ID}.desktop",
+                        Path.home() / ".config/autostart" / f"{LEGACY_ID}.desktop") if p.exists()]
+
+
 def install(autostart: bool) -> int:
     for path in launcher_paths(autostart):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(LAUNCHER.format(script=HERE / "app.py", app=APP_ID))
+        path.write_text(LAUNCHER.format(script=HERE / "app.py", app=APP_ID, title=TITLE[0]))
         path.chmod(0o755)
         print(f"wrote {path}")
-    print("「專案看板」is in the app menu" + ("; it starts at login" if autostart else ""))
+    for path in legacy_launchers():
+        path.unlink()
+        print(f"removed the old launcher {path}")
+    print(f"「{TITLE[0]}」is in the app menu" + ("; it starts at login" if autostart else ""))
     return 0
 
 
@@ -339,7 +352,7 @@ def run_app(a) -> int:
             now = time.time()
             try:
                 slow = self.slow if now - self.slow_at < SLOW_SECONDS else None
-                data = sn.snapshot(a.repo, a.jobq_dir, a.mount, now, slow=slow)
+                data = sn.snapshot(a.cfg["projects"], a.jobq_dir, a.cfg["mount"], now, slow=slow)
                 if slow is None:
                     self.slow, self.slow_at = {"prs": data["prs"], "branches": data["branches"]}, now
                 data["_ts"] = now
@@ -349,16 +362,20 @@ def run_app(a) -> int:
 
     app = QtWidgets.QApplication(sys.argv[:1])
     app.setApplicationName(APP_ID)
-    app.setApplicationDisplayName("專案看板")
+    app.setApplicationDisplayName(TITLE[0])
     app.setDesktopFileName(APP_ID)
     app.setQuitOnLastWindowClosed(False)
-    settings = QtCore.QSettings("lab", APP_ID)
+    settings = QtCore.QSettings("workbench", APP_ID)
+    if not settings.allKeys():                     # first run after the move: keep the owner's size, page and place
+        old = QtCore.QSettings("lab", LEGACY_ID)
+        for key in old.allKeys():
+            settings.setValue(key, old.value(key))
     if not a.snapshot_png:
         ZOOM[0] = settings.value("zoom", 1.0, type=float)
     app.setStyleSheet(build_qss())
     lock = QtCore.QLockFile(str(Path(QtCore.QDir.tempPath()) / f"{APP_ID}-{os.getuid()}.lock"))
     if not a.snapshot_png and not lock.tryLock(100):
-        print("專案看板 is already running")
+        print(f"{TITLE[0]} is already running")
         return 0
 
     def log_url(job_id):
@@ -698,7 +715,7 @@ def run_app(a) -> int:
 
         def __init__(self):
             super().__init__()
-            self.setWindowTitle("專案看板")
+            self.setWindowTitle(TITLE[0])
             self.data = None
             self.settings = settings
             self.keep_in_tray = self.settings.value("keep_in_tray", False, type=bool)
@@ -733,7 +750,7 @@ def run_app(a) -> int:
         def top_bar(self):
             bar = QtWidgets.QHBoxLayout()
             bar.setSpacing(6)
-            bar.addWidget(text("專案看板", "brand"))
+            bar.addWidget(text(TITLE[0], "brand"))
             bar.addSpacing(18)
             self.tabs = QtWidgets.QButtonGroup(self)
             for i, name in enumerate(("總覽", "工作", "分支與 PR", "工作線")):
@@ -946,6 +963,8 @@ def run_app(a) -> int:
             for r in data["attention"]:
                 kind, tone = KIND.get(r["kind"], (r["kind"], "muted"))
                 what = html.escape(str(r["what"]))
+                tag = (f'<span style="color:{C["faint"]}">{html.escape(r["project"])}</span>　'
+                       if r.get("project") and data["summary"][0].get("projects", 1) > 1 else "")
                 if str(r.get("url") or "").startswith("https://github.com/"):
                     what = f'<a href="{html.escape(r["url"])}" style="color:{C["text"]}">{what}</a>'
                     kind += "：點一下在瀏覽器開啟"
@@ -953,7 +972,7 @@ def run_app(a) -> int:
                     what = f'<a href="{log_url(str(r["what"]).split()[1])}" style="color:{C["text"]}">{what}</a>'
                     kind += "：點一下開啟它的 log"
                 detail = f'　<span style="color:{C["faint"]}">{html.escape(str(r["detail"]))}</span>' if r["detail"] else ""
-                row = text(f'<span style="color:{C[tone]}">●</span>　{what}{detail}', wrap=True)
+                row = text(f'<span style="color:{C[tone]}">●</span>　{tag}{what}{detail}', wrap=True)
                 row.setTextFormat(Qt.RichText)
                 row.setOpenExternalLinks(True)
                 row.setToolTip(kind)
@@ -1003,7 +1022,7 @@ def run_app(a) -> int:
             self.fresh.setStyleSheet(f"color: {C['bad'] if stale else C['faint']}")
             self.hero.show_data(self.data, now)
             self.small.show_data(self.data, now)
-            self.tray.setToolTip("專案看板\n" + headline(self.data, now))
+            self.tray.setToolTip(TITLE[0] + "\n" + headline(self.data, now))
 
     window = Window()
     thread = QtCore.QThread()
@@ -1043,20 +1062,20 @@ def run_app(a) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--repo", type=Path, default=HERE.parents[1], help="checkout to read STATUS and branches from")
-    ap.add_argument("--jobq-dir", type=Path, default=Path(os.environ.get("JOBQ_DIR", "/media/you/DATA/jobq")))
-    ap.add_argument("--mount", default="/media/you/DATA")
+    ap.add_argument("--config", type=Path, help=f"config file (default: {sn.CONFIG_PATH})")
     ap.add_argument("--small", action="store_true", help="start as the small always-on-top bar")
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--autostart", action="store_true", help="with --install: also start at login")
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--snapshot-png", help="draw the window once into this PNG and exit (QT_QPA_PLATFORM=offscreen)")
     a = ap.parse_args(argv)
+    a.cfg = sn.load_config(a.config)
+    TITLE[0] = a.cfg["title"]
+    a.jobq_dir = Path(a.cfg["jobq_dir"])
     if a.uninstall:
         return uninstall()
     if a.install:
         return install(a.autostart)
-    a.repo = a.repo.resolve()
     return run_app(a)
 
 

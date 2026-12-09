@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Project board snapshot: one JSON file with what the owner's dashboard shows.
+"""Workbench board snapshot: one JSON file with what the owner's board shows.
 
-The dashboard (a claude.ai artifact, readable on a phone) cannot read this workstation, so a Claude session runs this
-script and uploads its output; see README.md beside it. Everything here is read from the places that already hold it:
-jobq's job files, git and GitHub, docs/STATUS.zh-TW.md, df and nvidia-smi. Read-only; needs no GPU.
+Everything here is read from the places that already hold it: jobq's job files, git and GitHub for each project in
+the config, a project's docs/STATUS.zh-TW.md when the config says it keeps one, df and nvidia-smi. Read-only; needs
+no GPU. The config (see config.example.json) is `$WORKBENCH_BOARD_CONFIG`, else
+~/.config/workbench-board/config.json.
 
-    python3 scripts/board/snapshot.py --out /path/snapshot.json
+    python3 snapshot.py --out /path/snapshot.json
 """
 from __future__ import annotations
 
@@ -19,10 +20,37 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "kb"))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "jobq"))
-import jobq  # noqa: E402
-import kb  # noqa: E402
+CONFIG_PATH = Path(os.environ.get("WORKBENCH_BOARD_CONFIG",
+                                  Path.home() / ".config" / "workbench-board" / "config.json"))
+DEFAULTS = {"title": "工作站看板", "tools_dir": "", "jobq_dir": "/media/you/DATA/jobq",
+            "mount": "/media/you/DATA", "projects": []}
+
+jobq = kb = None   # jobq.py and kb.py, loaded from the config's tools_dir (they live with the jobq queue's checkout)
+
+
+def load_config(path: Path | None = None) -> dict:
+    """The config with defaults filled in. Projects: [{"name", "path", "status": bool}], paths made absolute."""
+    path = Path(path or CONFIG_PATH)
+    cfg = dict(DEFAULTS)
+    if path.exists():
+        cfg.update(json.loads(path.read_text(encoding="utf-8")))
+    cfg["projects"] = [{"name": p.get("name") or Path(p["path"]).name, "path": Path(p["path"]).expanduser(),
+                        "status": bool(p.get("status"))} for p in cfg["projects"]]
+    load_tools(cfg["tools_dir"])
+    return cfg
+
+
+def load_tools(tools_dir: str | Path) -> None:
+    """Import jobq and kb from <tools_dir>/jobq and <tools_dir>/kb (once)."""
+    global jobq, kb
+    if jobq is not None or not tools_dir:
+        return
+    for sub in ("kb", "jobq"):
+        sys.path.insert(0, str(Path(tools_dir).expanduser() / sub))
+    import jobq as _jobq  # noqa: E402
+    import kb as _kb  # noqa: E402
+    jobq, kb = _jobq, _kb
+
 
 STATUS_ZH = "docs/STATUS.zh-TW.md"
 JOBS_SHOWN = 40
@@ -189,26 +217,45 @@ def attention_rows(jobs: list[dict], prs: list[dict], branches: list[dict], deci
     for p in prs:
         if p["age_days"] > 2 and not p["draft"]:
             rows.append({"kind": "stale_pr", "what": f"#{p['number']} {p['title']}",
-                         "detail": f"{p['age_days']:.0f} d", "url": p["url"]})
+                         "detail": f"{p['age_days']:.0f} d", "url": p["url"], "project": p.get("project", "")})
     for b in branches:
         if b["flag"] == "push":
-            rows.append({"kind": "unpushed", "what": b["branch"], "detail": f"{b['ahead']} commits", "url": ""})
+            rows.append({"kind": "unpushed", "what": b["branch"], "detail": f"{b['ahead']} commits", "url": "",
+                         "project": b.get("project", "")})
     for d in decisions:
-        rows.append({"kind": "decision", "what": d["text"], "detail": "", "url": ""})
+        rows.append({"kind": "decision", "what": d["text"], "detail": "", "url": "", "project": d.get("project", "")})
     return rows
 
 
-def snapshot(root: Path, qdir: Path, mount: str, now: float, slow: dict | None = None) -> dict:
-    """`slow` carries the branch and PR rows of an earlier snapshot, for a caller that refreshes every minute and
-    asks git and GitHub less often."""
+def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, slow: dict | None = None) -> dict:
+    """`projects` as load_config gives them (a bare path means one project that keeps a STATUS). `slow` carries the
+    branch and PR rows of an earlier snapshot, for a caller that refreshes every minute and asks git and GitHub less
+    often."""
+    if isinstance(projects, Path):
+        projects = [{"name": projects.name, "path": projects, "status": True}]
     jobs = load_jobs(qdir)
-    prs = slow["prs"] if slow else pr_rows(root, now)
-    branches = slow["branches"] if slow else branch_table(root, prs)
-    zh = root / STATUS_ZH
-    text = zh.read_text(encoding="utf-8") if zh.exists() else ""
-    decisions = status_decisions(text)
-    en = (root / kb.STATUS_PATH).read_text(encoding="utf-8") if (root / kb.STATUS_PATH).exists() else ""
-    as_of = re.search(r"As of (\d{4}-\d{2}-\d{2})", en)
+    if slow:
+        prs, branches = slow["prs"], slow["branches"]
+    else:
+        prs, branches = [], []
+        for p in projects:
+            if not (p["path"] / ".git").exists():
+                continue
+            mine = [r | {"project": p["name"]} for r in pr_rows(p["path"], now)]
+            prs += mine
+            branches += [r | {"project": p["name"]} for r in branch_table(p["path"], mine)]
+    decisions, lines, as_of, pending = [], [], "", 0
+    for p in projects:
+        if not p["status"]:
+            continue
+        zh = p["path"] / STATUS_ZH
+        text = zh.read_text(encoding="utf-8") if zh.exists() else ""
+        decisions += [d | {"project": p["name"]} for d in status_decisions(text)]
+        lines += [r | {"project": p["name"]} for r in status_lines(text)]
+        en = (p["path"] / kb.STATUS_PATH).read_text(encoding="utf-8") if (p["path"] / kb.STATUS_PATH).exists() else ""
+        m = re.search(r"As of (\d{4}-\d{2}-\d{2})", en)
+        as_of = as_of or (m.group(1) if m else "")
+        pending += len(kb.status_pending(p["path"])[1])
     day_ago = now - 86400
     recent = [j for j in jobs if (j.get("ended") or 0) > day_ago]
     usage = usage_rows(jobs, now)
@@ -227,8 +274,10 @@ def snapshot(root: Path, qdir: Path, mount: str, now: float, slow: dict | None =
         "unpushed_branches": sum(b["flag"] == "push" for b in branches),
         "open_prs": len(prs),
         "stale_prs": sum(p["age_days"] > 2 and not p["draft"] for p in prs),
-        "status_as_of": as_of.group(1) if as_of else "",
-        "status_pending": len(kb.status_pending(root)[1]),
+        "status_as_of": as_of,
+        "status_pending": pending,
+        "status_kept": any(p["status"] for p in projects),
+        "projects": len(projects),
         "decisions": len(decisions),
         "gpu_free_gb": gpu_free_gb(),
         "ram_free_gb": ram_free_gb(),
@@ -236,23 +285,23 @@ def snapshot(root: Path, qdir: Path, mount: str, now: float, slow: dict | None =
         **disk(mount),
     }
     return {"summary": [summary], "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
-            "lines": status_lines(text), "attention": attention_rows(jobs, prs, branches, decisions, now)}
+            "lines": lines, "attention": attention_rows(jobs, prs, branches, decisions, now)}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", required=True, help="where to write the JSON")
-    ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]), help="checkout to read (default: this one)")
-    ap.add_argument("--jobq-dir", default=os.environ.get("JOBQ_DIR", "/media/you/DATA/jobq"))
-    ap.add_argument("--mount", default="/media/you/DATA")
+    ap.add_argument("--config", type=Path, help=f"config file (default: {CONFIG_PATH})")
     a = ap.parse_args(argv)
-    data = snapshot(Path(a.repo), Path(a.jobq_dir), a.mount, time.time())
+    cfg = load_config(a.config)
+    data = snapshot(cfg["projects"], Path(cfg["jobq_dir"]), cfg["mount"], time.time())
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     s = data["summary"][0]
-    print(f"{out}: {len(data['jobs'])} jobs, {len(data['branches'])} branches, {len(data['prs'])} PRs, "
-          f"{len(data['attention'])} items needing the owner; queue {s['running']} running / {s['queued']} queued")
+    print(f"{out}: {len(data['jobs'])} jobs, {len(data['branches'])} branches, {len(data['prs'])} PRs "
+          f"in {s['projects']} projects, {len(data['attention'])} items needing the owner; "
+          f"queue {s['running']} running / {s['queued']} queued")
     return 0
 
 

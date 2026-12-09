@@ -1,10 +1,15 @@
-"""Board snapshot tests: the pure parts (usage per day, STATUS parsing, what needs the owner)."""
+"""Board snapshot tests: the pure parts (usage per day, STATUS parsing, what needs the owner, the config).
+
+kb and jobq come from the config's tools_dir (the user's config, else config.example.json)."""
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import snapshot as sn  # noqa: E402
+
+sn.load_config(sn.CONFIG_PATH if sn.CONFIG_PATH.exists() else Path(__file__).parent / "config.example.json")
 
 
 def ts(text: str) -> float:
@@ -128,7 +133,7 @@ def test_app_tables_translate_states_and_leave_main_out():
     t = app.tables(SNAP)
     assert t["schedule"][1][0] == ["7", "train-a", "執行中", "25/100", "01:00", "02:00", 60, "依目前進度"]
     assert t["schedule"][2] == ["warn", None] and t["jobs"][2] == ["bad"]
-    assert t["branches"][1] == [["claude/x", "2026-11-20", 3, "2 個未推送", "超過一天未推送", 9]]
+    assert t["branches"][1] == [["claude/x", "2026-11-20", 3, "2 個未推送", "超過一天未推送", 9, ""]]
     assert [app.basis_text(b) for b in ("declared, overdue", "history, same name (3)", "unknown", "waits on a failed job")] == [
         "排工作時申報（已超時）", "同類工作的歷史", "沒有估計", "前一個工作失敗，不會執行"]
     assert ("24 小時內失敗", 2, True) in app.tiles(SNAP) and ("DATA 用量 %", 74, False) in app.tiles(SNAP)
@@ -142,9 +147,13 @@ def test_app_draws_without_a_display(tmp_path):
     except ImportError:
         pytest.skip("PyQt5 is not installed for this Python")
     (tmp_path / "jobq/jobs").mkdir(parents=True)
+    tools = json.loads((Path(__file__).parent / "config.example.json").read_text())["tools_dir"]
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"tools_dir": tools, "jobq_dir": str(tmp_path / "jobq"), "mount": str(tmp_path),
+                               "projects": [{"name": "here", "path": str(Path(__file__).parent)}]}))
     png = tmp_path / "board.png"
     env = {**__import__("os").environ, "QT_QPA_PLATFORM": "offscreen", "BOARD_OFFLINE": "1"}
-    res = subprocess.run([sys.executable, str(Path(__file__).parent / "app.py"), "--jobq-dir", str(tmp_path / "jobq"),
+    res = subprocess.run([sys.executable, str(Path(__file__).parent / "app.py"), "--config", str(cfg),
                           "--snapshot-png", str(png)], capture_output=True, text=True, env=env, timeout=120)
     assert res.returncode == 0, res.stderr[-600:]
     assert png.stat().st_size > 20_000 and (tmp_path / "board-small.png").stat().st_size > 500
@@ -194,3 +203,12 @@ def test_app_speaks_in_plain_lengths_days_and_one_headline():
     done = {"jobs": [{"state": "failed", "started": "2026-11-21 20:00", "minutes": 3, "name": "x"},
                      {"state": "done", "started": "2026-11-21 19:00", "minutes": 75, "name": "train-a"}]}
     assert app.last_done(done) == "上一個完成的工作：train-a（19:00 開始，跑了 1 小時 15 分）"
+
+
+def test_config_fills_defaults_names_projects_and_marks_status(tmp_path):
+    cfg_path = tmp_path / "c.json"
+    cfg_path.write_text(json.dumps({"projects": [{"path": "~/a/proj"}, {"name": "I", "path": "/x", "status": True}]}))
+    cfg = sn.load_config(cfg_path)
+    assert cfg["title"] == "工作站看板" and cfg["mount"] == sn.DEFAULTS["mount"]
+    assert [(p["name"], p["status"]) for p in cfg["projects"]] == [("proj", False), ("I", True)]
+    assert cfg["projects"][0]["path"] == Path.home() / "a" / "proj"
