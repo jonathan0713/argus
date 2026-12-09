@@ -147,8 +147,10 @@ def scholar_papers(key: str) -> list[dict]:
         arxiv = str(p.get("arxiv_id") or "")
         url = f"https://arxiv.org/abs/{arxiv}" if arxiv else str(p.get("url") or "")
         score = p.get("ranking_score")
+        venue = " ".join(str(p.get("conference") or p.get("source") or "").split())
+        short = re.search(r"\(([^()]{2,16})\)$", venue)              # "Conference on ... (NeurIPS)" -> "NeurIPS"
         out.append({"title": " ".join(str(p["title"]).split()), "url": url,
-                    "venue": str(p.get("conference") or p.get("source") or ""),
+                    "venue": short.group(1) if short else venue[:24],
                     "date": str(p.get("digest_date") or p.get("publication_date") or ""),
                     "relevance": round(100 * (2 * float(score) - 1)) if isinstance(score, (int, float)) else None})
     return out

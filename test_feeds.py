@@ -45,11 +45,13 @@ def test_scholar_papers_link_arxiv_and_show_the_sites_relevance(monkeypatch):
         seen["url"], seen["auth"] = url, (headers or {}).get("Authorization")
         return json.dumps({"success": True, "papers": [
             {"title": "ReaDiT  Guidance", "arxiv_id": "2609.04649", "ranking_score": 0.9, "conference": "",
-             "digest_date": "2026-09-07"}, {"title": ""}]}).encode()
+             "digest_date": "2026-09-07"}, {"title": ""},
+            {"title": "B", "conference": "Conference on Neural Information Processing Systems (NeurIPS)"}]}).encode()
 
     monkeypatch.setattr(feeds, "_get", fake_get)
     assert feeds.scholar_papers("k") == [{"title": "ReaDiT Guidance", "url": "https://arxiv.org/abs/2609.04649",
-                                          "venue": "", "date": "2026-09-07", "relevance": 80}]
+                                          "venue": "", "date": "2026-09-07", "relevance": 80},
+                                         {"title": "B", "url": "", "venue": "NeurIPS", "date": "", "relevance": None}]
     assert seen["auth"] == "Bearer k" and seen["url"].startswith("https://api.scholar-inbox.com/v1/digest?")
 
 

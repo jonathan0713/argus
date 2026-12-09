@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0F1216">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Argus</title>
+<style>
+  :root { --bg:#0F1216; --card:#171B21; --raised:#1E232B; --text:#EEF1F5; --sub:#8D97A6; --faint:#5B6472;
+          --bad:#FF6B5E; --warn:#F6B93B; --info:#6CB2FF; --ok:#3DD68C; --amber:#F6B93B; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, "Noto Sans TC", sans-serif;
+         padding: max(12px, env(safe-area-inset-top)) 12px max(24px, env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: baseline; gap: 10px; margin: 4px 4px 10px; }
+  header h1 { font-size: 18px; letter-spacing: .08em; margin: 0; }
+  header .at { margin-left: auto; color: var(--sub); font-variant-numeric: tabular-nums; }
+  .stale { color: var(--warn) !important; }
+  .headline { margin: 0 4px 12px; }
+  .card { background: var(--card); border-radius: 14px; padding: 14px 16px; margin-bottom: 12px; }
+  .caps { font-size: 13px; font-weight: 700; color: var(--sub); letter-spacing: .06em; margin-bottom: 8px; }
+  .alert { color: var(--bad); font-weight: 700; margin: 4px 0; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 7px 0; }
+  .row + .row { border-top: 1px solid #222832; }
+  .grow { flex: 1; min-width: 0; }
+  .one { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .faint { color: var(--faint); font-size: 13px; }
+  .row > .faint:last-child { flex: none; max-width: 40%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { color: var(--sub); font-size: 14px; }
+  .dot { width: 16px; height: 16px; border-radius: 50%; flex: none; }
+  .ring { background: transparent !important; border: 3.5px solid; }
+  details summary { list-style: none; cursor: pointer; }
+  details summary::-webkit-details-marker { display: none; }
+  details .more { padding: 2px 0 6px 26px; }
+  .name { font-size: 20px; font-weight: 700; word-break: break-all; }
+  .times { display: flex; align-items: center; gap: 10px; margin: 8px 0 4px; font-variant-numeric: tabular-nums; }
+  .times b { font-size: 26px; }
+  .track { flex: 1; height: 4px; background: var(--raised); border-radius: 2px; position: relative; }
+  .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--amber); border-radius: 2px; }
+  .late .fill { background: var(--bad); }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px 8px; }
+  .tiles b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .tiles span { font-size: 12px; color: var(--sub); }
+  .bad { color: var(--bad); }
+  a { color: var(--text); text-decoration: none; }
+  .time { color: var(--amber); font-weight: 700; font-variant-numeric: tabular-nums; width: 48px; flex: none; }
+  .error { color: var(--warn); margin: 0 4px 12px; display: none; }
+</style>
+</head>
+<body>
+<header><h1 id="title">ARGUS</h1><span class="at" id="at"></span></header>
+<p class="error" id="error">連不上 Argus：工作站關機、Argus 沒開，或手機的 Tailscale 沒連上。</p>
+<p class="headline" id="headline"></p>
+<section class="card" id="alerts" hidden><div class="caps">告警</div><div id="alertList"></div></section>
+<section class="card"><div class="caps">需要你處理</div><div id="sessions"></div></section>
+<section class="card" id="nowCard"></section>
+<section class="card" id="nextCard"><div class="caps"><span>接下來</span> <span class="faint" id="queue"></span></div><div id="next"></div></section>
+<section class="card"><div class="caps">今天</div><div class="tiles" id="tiles"></div></section>
+<section class="card" id="reading"><div class="caps">論文　Scholar Inbox</div><div id="papers"></div>
+  <div class="caps" style="margin-top:12px">新聞</div><div id="news"></div></section>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const n = Object.assign(document.createElement(tag), props);
+  for (const k of kids) n.append(k);
+  return n;
+};
+let last = 0;
+
+function dot(color, hollow) {
+  const d = el("span", { className: "dot" + (hollow ? " ring" : "") });
+  if (hollow) d.style.borderColor = color; else d.style.background = color;
+  return d;
+}
+
+function render(v) {
+  document.title = v.title || "Argus";
+  $("title").textContent = (v.title || "Argus").toUpperCase();
+  $("headline").textContent = v.headline || "";
+  if (v.colors) for (const [k, c] of Object.entries(v.colors)) document.documentElement.style.setProperty("--" + k, c);
+
+  $("alerts").hidden = !(v.alerts && v.alerts.length);
+  $("alertList").replaceChildren(...(v.alerts || []).map((t) => el("div", { className: "alert", textContent: "● " + t })));
+
+  const ss = v.sessions || [];
+  $("sessions").replaceChildren(...(ss.length ? ss.map((s) => {
+    const head = el("summary", { className: "row" }, dot(s.color, s.hollow),
+      el("div", { className: "grow" }, el("div", { className: "one", textContent: s.title }),
+        el("div", { className: "faint", textContent: [s.word, s.ago, s.project].filter(Boolean).join("　") })));
+    const more = el("div", { className: "more" }, ...s.lines.map((t) => el("div", { className: "sub", textContent: t })));
+    return s.lines.length ? el("details", {}, head, more) : head;
+  }) : [el("div", { className: "sub", textContent: "目前沒有 session 需要你處理。" })]));
+
+  const n = v.now || {};
+  const now = $("nowCard");
+  now.className = "card" + (n.status === "late" ? " late" : "");
+  if (n.running) {
+    const fill = el("div", { className: "fill" });
+    fill.style.width = Math.round(100 * (n.fraction || 0)) + "%";
+    now.replaceChildren(el("div", { className: "caps", textContent: "現在在跑　#" + n.id }),
+      el("div", { className: "name", textContent: n.name }),
+      el("div", { className: "times" }, el("b", { textContent: n.start }), el("div", { className: "track" }, fill),
+        el("b", { textContent: n.end, style: "color:var(--amber)" })),
+      el("div", { className: "sub", textContent: [n.elapsed, n.remaining].filter(Boolean).join("　") }));
+  } else {
+    now.replaceChildren(el("div", { className: "caps", textContent: "現在" }), el("div", { textContent: n.name || "" }));
+  }
+
+  $("queue").textContent = v.queue || "";
+  const nx = v.next || [];
+  $("next").replaceChildren(...(nx.length ? nx.map((r) => el("div", { className: "row" },
+    el("span", { className: "time", textContent: r.time || "—" }),
+    el("div", { className: "grow" }, el("div", { className: "one" + (r.blocked ? " bad" : ""), textContent: r.name }),
+      el("div", { className: "faint", textContent: "#" + r.id })),
+    el("span", { className: "sub", textContent: r.length || "" }))) : [el("div", { className: "sub", textContent: "沒有排隊中的工作。" })]));
+
+  $("tiles").replaceChildren(...(v.tiles || []).map((t) => el("div", {},
+    el("b", { className: t.bad ? "bad" : "", textContent: t.value }), el("span", { textContent: t.name }))));
+
+  const links = (xs, empty) => xs.length ? xs.map((x) => el("div", { className: "row" },
+    el("a", { className: "grow one", href: x.url, target: "_blank", rel: "noopener noreferrer", textContent: x.title }),
+    el("span", { className: "faint", textContent: x.note || "" }))) : [el("div", { className: "faint", textContent: empty })];
+  $("papers").replaceChildren(...links(v.papers || [], "還沒有推薦（電腦上還沒放 API key，或今天還沒更新）"));
+  $("news").replaceChildren(...links(v.news || [], "這一週沒有抓到大新聞"));
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("data.json", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+    last = Date.now();
+    $("error").style.display = "none";
+  } catch (e) {
+    $("error").style.display = "block";
+  }
+  const age = last ? Math.round((Date.now() - last) / 1000) : null;
+  $("at").textContent = age === null ? "" : (age < 20 ? "剛剛更新" : `${Math.round(age / 60)} 分鐘前`);
+  $("at").classList.toggle("stale", age !== null && age > 120);
+}
+refresh();
+setInterval(refresh, 15000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>

@@ -51,6 +51,15 @@ Every 30 seconds in a background thread (branches and PRs every 5 minutes): jobq
 project, STATUS for projects that keep one, `df`, `nvidia-smi`, `/proc/meminfo`. The board keeps no registry of its
 own. `snapshot.py --out <file>` writes the same data as JSON.
 
+## On the phone
+
+With `"web": {"host": "<this machine's Tailscale address>", "port": 8765}` in the config, the running board also
+serves a read-only page (`web.py`, `web/index.html`) at `http://<host>:8765/`: the headline, alerts, sessions, the
+running and next jobs, today's numbers, papers and news, refreshed every 15 seconds. It binds that one address only
+(every-interface hosts are refused), so it is reached from the owner's devices on the same tailnet and not from the
+LAN or the internet; it has no actions and carries no paths or conversation links. On the phone: install Tailscale,
+sign in to the same account, open the address, and add it to the home screen.
+
 ## Agent sessions
 
 `hooks/agent_event.py` is a Claude Code hook that writes where each session stands to

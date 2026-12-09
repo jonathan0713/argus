@@ -294,3 +294,16 @@ def test_stuck_jobs_lead_the_board_and_are_announced_once():
     assert app.stuck_notices(None, data) == ([], {"3019:wait"})
     assert app.stuck_notices(set(), data)[0] == [("critical", "排程卡住", line)]
     assert app.stuck_notices({"3019:wait"}, data)[0] == []
+
+
+def test_the_phone_view_carries_the_boards_words_and_no_paths():
+    import app
+    data = {**SNAP, "sessions": [{"id": "s1", "title": "訓練 A", "project": "lab", "level": "attention",
+                                  "since": 0, "asks": "AskUserQuestion", "jobs": [], "failed": [], "branches": [],
+                                  "cwd": "/home/x/secret", "open": "claude://code/continue?session=local_1"}],
+            "feeds": {"news": [{"title": "GR00T N2", "url": "https://n/x", "source": "NVIDIA", "at": 0}]}}
+    v = app.phone_view(data, 0)
+    assert v["sessions"][0]["word"] == "等你介入" and v["sessions"][0]["lines"] == ["在等你回答問題"]
+    assert v["news"] == [{"title": "GR00T N2", "url": "https://n/x", "note": "NVIDIA"}]
+    text = json.dumps(v, ensure_ascii=False)
+    assert "/home/x/secret" not in text and "claude://" not in text

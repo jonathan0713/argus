@@ -30,6 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import feeds  # noqa: E402
+import web  # noqa: E402
 import snapshot as sn  # noqa: E402
 
 REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
@@ -293,6 +294,33 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
             *([("STATUS 未收進", s["status_pending"], s["status_pending"] > 0)] if s.get("status_kept", True) else []),
             ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False),
             ("GPU 溫度 °C", s.get("gpu_c"), any(t["hot"] and t["name"].startswith("GPU") for t in data.get("temps", [])))]
+
+
+def phone_view(data: dict, now: float) -> dict:
+    """What the phone page shows (web.py serves it as JSON): the same words as the board, no paths, no actions."""
+    v = now_view(data, now)
+    sessions = []
+    for r in data.get("sessions", []):
+        word, tone = LEVEL[r["level"]]
+        sessions.append({"title": r["title"], "project": r["project"], "word": word, "ago": ago(r["since"], now),
+                         "color": C["faint"] if r["level"] == "running" else C[tone],
+                         "hollow": r["level"] in ("running", "waiting"),
+                         "lines": [t for t, _tone, _job in session_lines(r)]})
+    f = data.get("feeds") or {}
+    return {
+        "title": TITLE[0], "at": time.strftime("%H:%M", time.localtime(now)), "headline": headline(data, now),
+        "alerts": stuck_lines(data) + hot_lines(data),
+        "sessions": sessions,
+        "now": {"running": v["running"], "name": v["name"], "id": v["id"], "start": v["start"], "end": v["end"],
+                "fraction": v["fraction"], "remaining": v["remaining"], "elapsed": v["elapsed"], "status": v["status"]},
+        "next": [{"time": d["time"], "id": d["id"], "name": d["name"], "length": d["length"], "blocked": d["blocked"]}
+                 for d in departures(data)],
+        "queue": queue_line(data, now),
+        "tiles": [{"name": n, "value": "—" if v_ is None else v_, "bad": bool(b)} for n, v_, b in tiles(data)],
+        "papers": [{"title": x["title"], "url": x["url"], "note": x.get("venue", "")} for x in f.get("papers") or []],
+        "news": [{"title": x["title"], "url": x["url"], "note": x["source"]} for x in f.get("news") or []],
+        "colors": {k: C[k] for k in ("bg", "card", "raised", "text", "sub", "faint", "bad", "warn", "info", "ok", "amber")},
+    }
 
 
 def stuck_lines(data: dict) -> list[str]:
@@ -1086,6 +1114,7 @@ def run_app(a) -> int:
             self.levels = None          # session id -> level at the last read, for the desktop notices
             self.hot = None             # parts too hot at the last read
             self.stuck = None           # jobs held back by the machine at the last read
+            self.web_board = None       # the phone page's view, when the config turns the page on
             self.popups = {}            # session id -> its floating card, while the board is not in front
             self.cards = []
             self.expanded = set()       # sessions whose details the owner opened, kept across reads
@@ -1533,6 +1562,8 @@ def run_app(a) -> int:
                     self.float_up(next(r for r in sessions if r["id"] == sid), summary, body)
             self.sink(sessions)
             self.levels = {r["id"]: r["level"] for r in sessions}
+            if self.web_board is not None:
+                self.web_board.set(phone_view(data, now))
             jam, self.stuck = stuck_notices(self.stuck, data)
             for urgency, summary, body in jam:
                 self.notify(urgency, summary, body)
@@ -1613,6 +1644,15 @@ def run_app(a) -> int:
     second = QtCore.QTimer()
     second.timeout.connect(window.tick)                          # also lets Python see the signal
     second.start(1000)
+    site = a.cfg.get("web") or {}
+    if site.get("host"):                                         # the phone page, on the one address named
+        try:
+            window.web_board = web.Board()
+            web.serve(window.web_board, site["host"], site.get("port", 8765))
+            print(f"phone page: http://{site['host']}:{site.get('port', 8765)}/")
+        except (OSError, ValueError) as exc:
+            window.web_board = None
+            print(f"phone page not started: {exc}")
     QtNetwork.QLocalServer.removeServer(channel)                 # a stale socket left by a crash
     server = QtNetwork.QLocalServer()
     server.newConnection.connect(lambda: window.on_command(server))
