@@ -15,6 +15,18 @@ from it. It came out of the lab repo (`scripts/board/`, history kept) on 2026-12
 /usr/bin/python3 app.py --uninstall
 ```
 
+A shortcut brings the board to the front or hides it: `app.py --toggle` tells the running board (through a local
+socket; starting the app again from the menu brings it forward the same way). On GNOME the owner's is Ctrl+Alt+A:
+
+```
+P=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/argus/
+S=org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P
+gsettings set $S name Argus
+gsettings set $S command "/usr/bin/python3 $PWD/app.py --toggle"
+gsettings set $S binding '<Primary><Alt>a'
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['$P']"   # adds to an empty list
+```
+
 `--install` also removes the old lab board's launchers (`lab-board.desktop`, `workbench-board.desktop`). On its first start the app copies the
 old board's settings (text size, last page, window place). It needs the system Python (PyQt5 comes with it); no
 package is installed.

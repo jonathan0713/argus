@@ -401,7 +401,7 @@ QToolTip {{ background: {C['raised']}; color: {C['text']}; border: 1px solid {C[
 
 
 def run_app(a) -> int:
-    from PyQt5 import QtCore, QtGui, QtWidgets
+    from PyQt5 import QtCore, QtGui, QtNetwork, QtWidgets
     Qt = QtCore.Qt
 
     class Fetcher(QtCore.QObject):
@@ -442,8 +442,17 @@ def run_app(a) -> int:
         ZOOM[0] = settings.value("zoom", 1.0, type=float)
     app.setStyleSheet(build_qss())
     lock = QtCore.QLockFile(str(Path(QtCore.QDir.tempPath()) / f"{APP_ID}-{os.getuid()}.lock"))
+    channel = f"{APP_ID}-{os.getuid()}"            # a second start tells the running one what to do, then exits
     if not a.snapshot_png and not lock.tryLock(100):
-        print(f"{TITLE[0]} is already running")
+        sock = QtNetwork.QLocalSocket()
+        sock.connectToServer(channel)
+        if sock.waitForConnected(500):
+            sock.write(b"toggle" if a.toggle else b"show")
+            sock.flush()
+            sock.waitForBytesWritten(500)
+            sock.disconnectFromServer()
+        else:
+            print(f"{TITLE[0]} is already running")
         return 0
 
     def log_url(job_id):
@@ -1189,6 +1198,27 @@ def run_app(a) -> int:
             self.hide()
             self.small.show()
 
+        def toggle(self):
+            """The shortcut (app.py --toggle): hide the board when it is in front, else bring it to the front. A
+            window that is open but behind others is shown again, since GNOME lets a newly shown window take focus
+            but may refuse to raise one that is already mapped."""
+            if self.isVisible() and self.isActiveWindow() and not self.isMinimized():
+                self.hide()
+                return
+            if self.isVisible():
+                self.hide()
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+            self.show_full()
+
+        def on_command(self, server):
+            sock = server.nextPendingConnection()
+            if sock is None:
+                return
+            sock.waitForReadyRead(500)
+            word = bytes(sock.readAll()).decode(errors="replace").strip()
+            sock.disconnectFromServer()
+            self.toggle() if word == "toggle" else self.show_full()
+
         def save(self):
             self.settings.setValue("geometry", self.saveGeometry())
             self.settings.setValue("small_pos", self.small.pos())
@@ -1330,6 +1360,10 @@ def run_app(a) -> int:
     second = QtCore.QTimer()
     second.timeout.connect(window.tick)                          # also lets Python see the signal
     second.start(1000)
+    QtNetwork.QLocalServer.removeServer(channel)                 # a stale socket left by a crash
+    server = QtNetwork.QLocalServer()
+    server.newConnection.connect(lambda: window.on_command(server))
+    server.listen(channel)
     window.request.emit()
     window.show_small() if a.small else window.show()
     code = app.exec_()
@@ -1342,6 +1376,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config", type=Path, help=f"config file (default: {sn.CONFIG_PATH})")
     ap.add_argument("--small", action="store_true", help="start as the small always-on-top bar")
+    ap.add_argument("--toggle", action="store_true",
+                    help="bring the running board to the front, or hide it if it is in front (for a shortcut)")
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--autostart", action="store_true", help="with --install: also start at login")
     ap.add_argument("--uninstall", action="store_true")
