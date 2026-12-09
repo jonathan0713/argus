@@ -135,3 +135,34 @@ def test_desktop_ids_map_cli_sessions_to_the_app_and_skip_archived(tmp_path):
     assert sn.desktop_ids(tmp_path) == {"c1": "local_a", "c2": "local_a"}
     assert sn.open_url("local_a") == "claude://code/continue?session=local_a&source=workbench_board"
     assert sn.open_url("") == ""
+
+
+def _line(**d):
+    return json.dumps(d) + "\n"
+
+
+def test_background_tasks_run_until_their_notice_and_are_read_as_the_file_grows(tmp_path):
+    f = tmp_path / "t.jsonl"
+    f.write_text(_line(type="user", toolUseResult={"backgroundTaskId": "b1"}, timestamp="2026-12-09T10:00:00Z")
+                 + _line(type="user", toolUseResult={"status": "async_launched", "agentId": "a1"},
+                         timestamp="2026-12-09T10:00:00Z"))
+    now = sn._ts("2026-12-09T11:00:00Z")
+    assert sorted(sn.background_tasks(f, now)) == ["a1", "b1"]
+    with f.open("a") as h:
+        h.write(_line(type="user", message={"content": "<task-notification>\n<task-id>b1</task-id>\n"}))
+    assert sn.background_tasks(f, now) == ["a1"]
+    assert sn.background_tasks(f, now + 13 * 3600) == []          # no notice in 12 hours: taken as gone
+
+
+def test_a_finished_turn_with_work_still_running_is_waiting_not_done(tmp_path):
+    now = 10_000.0
+    sessions = {"s1": {"session_id": "s1", "state": "done", "since": now - 60, "at": now - 60,
+                       "cwd": "/w/lab", "transcript": ""}}
+    queued = [job("7", "running", session="s1")]
+    assert sn.session_rows(sessions, queued, [], PROJECTS, {}, now)[0]["level"] == "waiting"
+    assert sn.session_rows(sessions, [], [], PROJECTS, {}, now)[0]["level"] == "done"
+
+
+def test_the_notice_when_the_work_behind_an_answer_ends():
+    import app
+    assert app.notices({"s1": "waiting"}, [card("done")]) == [("low", "工作跑完了", "lab　訓練 A")]

@@ -41,7 +41,8 @@ STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執
          "cancelled": ("已取消", ""), "blocked": ("被擋住", "bad")}
 KIND = {"failed_job": ("工作失敗", "bad"), "stale_pr": ("PR 待合併", "warn"), "unpushed": ("未推送", "warn"),
         "decision": ("待你決定", "muted")}
-LEVEL = {"attention": ("等你介入", "warn"), "done": ("完成", "info"), "running": ("執行中", "muted"),
+LEVEL = {"attention": ("等你介入", "warn"), "done": ("完成", "info"), "waiting": ("有初步回覆，工作還在跑", "info"),
+         "running": ("執行中", "muted"),
          "idle": ("閒置", "muted")}
 ASKS = {"AskUserQuestion": "在等你回答問題", "ExitPlanMode": "在等你核准計畫"}
 FLAG = {"push": "超過一天未推送", "merge": "超過兩天未合併"}
@@ -209,6 +210,8 @@ def session_lines(r: dict) -> list[tuple[str, str, str]]:
         words = "、".join(f"#{j['id']} {STATE.get(j['state'], (j['state'],))[0]}" for j in r["jobs"][:6])
         more = f" 等 {len(r['jobs'])} 個" if len(r["jobs"]) > 6 else ""
         out.append((f"工作 {words}{more}", "sub", ""))
+    if r.get("background"):
+        out.append((f"背景任務 {r['background']} 個還在跑", "sub", ""))
     for b in r["branches"]:
         out.append((f"分支 {b} 超過一天未推送", "warn", ""))
     return out
@@ -227,6 +230,8 @@ def notices(prev: dict[str, str] | None, sessions: list[dict]) -> list[tuple[str
         where = f"{r['project']}　" if r["project"] else ""
         if level == "attention":
             out.append(("normal", "需要你介入", where + r["title"]))
+        elif level == "done" and old == "waiting":
+            out.append(("low", "工作跑完了", where + r["title"]))
         elif level == "done" and old != "done":
             ran = (r["since"] - r["turn_started"]) / 60 if r.get("turn_started") else 0
             if ran >= DONE_NOTIFY_MINUTES:
@@ -857,7 +862,7 @@ def run_app(a) -> int:
             self.close.clicked.connect(lambda: self.dismissed.emit(self.sid))
             self.close.setVisible(False)
             line.addWidget(self.close)
-            dot = text("○" if r["level"] == "running" else "●")
+            dot = text("○" if r["level"] in ("running", "waiting") else "●")     # hollow: something still runs
             dot.setStyleSheet(f"color: {C['faint'] if r['level'] == 'running' else C[tone]}; font-size: {px(15)}px;")
             line.addWidget(dot)
             outer.addLayout(line)

@@ -212,11 +212,61 @@ def ram_free_gb() -> float | None:
 # ---------------------------------------------------------------- agent sessions
 
 _facts_cache: dict[str, tuple[int, dict]] = {}
+_bg_cache: dict[str, dict] = {}
+BACKGROUND_HOURS = 12   # a background task with no end notice after this long is taken as gone (killed, CLI closed)
+TASK_ID = re.compile(r"<task-id>([A-Za-z0-9_-]+)</task-id>")
+
+
+def background_tasks(path: str | Path, now: float) -> list[str]:
+    """Ids of background tasks (a Bash command run in the background, an agent launched to run on its own) that the
+    session started and that have not sent their end notice yet. Read from the transcript as it grows: a launch is a
+    tool result with backgroundTaskId or an async_launched agentId; an end is a <task-notification> naming the id."""
+    if not path:
+        return []
+    path = str(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return []
+    c = _bg_cache.get(path)
+    if c is None or size < c["offset"]:
+        c = _bg_cache[path] = {"offset": 0, "launched": {}, "ended": set()}
+    if size > c["offset"]:
+        with open(path, "rb") as f:
+            f.seek(c["offset"])
+            chunk = f.read()
+        cut = chunk.rfind(b"\n") + 1            # only whole lines; the rest is read next time
+        for raw in chunk[:cut].splitlines():
+            if b"backgroundTaskId" not in raw and b"async_launched" not in raw and b"task-notification" not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            r = d.get("toolUseResult")
+            if isinstance(r, dict):
+                tid = r.get("backgroundTaskId") or (r.get("agentId") if r.get("status") == "async_launched" else None)
+                if tid:
+                    c["launched"][tid] = _ts(d.get("timestamp")) or now
+            if b"<task-notification>" in raw:      # a queue record, an attachment or a user message carries it
+                c["ended"].update(TASK_ID.findall(raw.decode("utf-8", "replace")))
+        c["offset"] += cut
+    return [t for t, at in c["launched"].items()
+            if t not in c["ended"] and now - at < BACKGROUND_HOURS * 3600]
+
+
+def _ts(value) -> float:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def transcript_facts(path: str | Path) -> dict:
     """The session's title and its latest git branch and cwd, from the end of its transcript (cached by size)."""
     path = Path(path)
+    if not path or not path.is_file():      # no transcript found: Path("") would be the current directory
+        return {}
     try:
         size = path.stat().st_size
     except OSError:
@@ -318,12 +368,13 @@ def project_of(cwd: str, projects: list[dict]) -> str:
     return best.split("\0")[1] if best else (Path(cwd).name if cwd else "")
 
 
-LEVEL_ORDER = {"attention": 0, "done": 1, "running": 2, "idle": 3}
+LEVEL_ORDER = {"attention": 0, "done": 1, "waiting": 2, "running": 3, "idle": 4}
 
 
 def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dict], projects: list[dict],
                  dismissed: dict[str, float], now: float, links: dict[str, str] | None = None) -> list[dict]:
-    """One row per session worth showing: what state it is in (level: attention, done, running, idle), the jobs it
+    """One row per session worth showing: what state it is in (level: attention; done, only once nothing it started
+    still runs; waiting, its turn ended but its jobq jobs or background tasks still run; running; idle), the jobs it
     queued that run, wait or failed, a link that opens it in the desktop app (links: CLI id -> app id), and its branch when that branch is not pushed. A failed job does not change the
     level or bring a dismissed session back (owner, 2026-12-09: the agent usually fixes it on its own); it is listed
     in the session's details. Sessions known only from jobq show while they have jobs running or queued."""
@@ -338,7 +389,9 @@ def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dic
         mine = by_session.get(sid, [])
         active = [j for j in mine if j["state"] in ("running", "queued")]
         failed = [j for j in mine if j["state"] == "failed" and now - (j.get("ended") or 0) < 86400]
-        facts = transcript_facts(st.get("transcript") or find_transcript(sid))
+        transcript = st.get("transcript") or find_transcript(sid)
+        facts = transcript_facts(transcript)
+        background = background_tasks(transcript, now) if st.get("state") in ("done", "running", "needs_you") else []
         cwd = st.get("cwd") or facts.get("cwd") or next((j.get("cwd") for j in mine if j.get("cwd")), "")
         project = project_of(cwd, projects)
         branch = facts.get("branch", "")
@@ -349,6 +402,8 @@ def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dic
         seen = dismissed.get(sid, 0)
         if state == "needs_you":
             level = "attention"
+        elif state == "done" and (active or background):
+            level = "waiting"           # the turn has an answer, but jobs or background tasks still run
         elif state == "done":
             level = "done"
         elif state == "running" or active:
@@ -367,7 +422,7 @@ def session_rows(sessions: dict[str, dict], jobs: list[dict], branches: list[dic
                      "asks": st.get("asks", ""), "turn_started": st.get("turn_started"),
                      "jobs": [{"id": j["id"], "name": j["name"], "state": j["state"]} for j in active],
                      "failed": [{"id": j["id"], "name": j["name"], "reason": j.get("reason") or ""} for j in failed],
-                     "branches": unpushed, "branch": branch, "cwd": cwd, "open": open_url(links.get(sid, ""))})
+                     "branches": unpushed, "branch": branch, "cwd": cwd, "background": len(background), "open": open_url(links.get(sid, ""))})
     rows.sort(key=lambda r: (LEVEL_ORDER[r["level"]], -r["at"]))
     return rows
 

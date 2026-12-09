@@ -45,8 +45,9 @@ would add to `~/.claude/settings.json`; `--apply` backs the file up and adds the
 owner's hooks; `--remove` takes them out again.
 
 In 需要你處理 each recent session is one line, waiting ones first, like a sidebar entry: its title and a dot, yellow
-when it waits for the owner (a permission, a question, a plan), blue when its turn is done, a hollow grey ring while
-it runs. A failed job does not colour the line or bring a dismissed session back (owner, 2026-12-09: the agent usually
+when it waits for the owner (a permission, a question, a plan), blue when its turn is done and nothing it started still runs (time to reply), a hollow blue ring when
+its turn has an answer but its jobq jobs or background tasks still run (read from the transcript: a launch, then a
+`<task-notification>` naming it; none after 12 hours counts as gone), a hollow grey ring while it runs. A failed job does not colour the line or bring a dismissed session back (owner, 2026-12-09: the agent usually
 fixes it itself). A click on the line opens that conversation in the Claude desktop app (`claude://code/continue?session=local_…`;
 the app's own id comes from its records in `~/.config/Claude/claude-code-sessions`; a terminal session has no link
 and the click opens its details instead). ▸ opens a few lines below it with its running and queued jobs (jobq's `session` field says
