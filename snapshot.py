@@ -24,7 +24,7 @@ _NEW_CONFIG = Path.home() / ".config" / "argus" / "config.json"
 _OLD_CONFIG = Path.home() / ".config" / "workbench-board" / "config.json"
 CONFIG_PATH = Path(os.environ.get("ARGUS_CONFIG") or os.environ.get("WORKBENCH_BOARD_CONFIG")
                    or (_OLD_CONFIG if _OLD_CONFIG.exists() and not _NEW_CONFIG.exists() else _NEW_CONFIG))
-DEFAULTS = {"title": "工作站看板", "tools_dir": "", "jobq_dir": "/media/you/DATA/jobq",
+DEFAULTS = {"title": "Argus", "tools_dir": "", "jobq_dir": "/media/you/DATA/jobq",
             "mount": "/media/you/DATA", "projects": []}
 
 jobq = kb = None   # jobq.py and kb.py, loaded from the config's tools_dir (they live with the jobq queue's checkout)

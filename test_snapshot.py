@@ -209,6 +209,6 @@ def test_config_fills_defaults_names_projects_and_marks_status(tmp_path):
     cfg_path = tmp_path / "c.json"
     cfg_path.write_text(json.dumps({"projects": [{"path": "~/a/proj"}, {"name": "I", "path": "/x", "status": True}]}))
     cfg = sn.load_config(cfg_path)
-    assert cfg["title"] == "工作站看板" and cfg["mount"] == sn.DEFAULTS["mount"]
+    assert cfg["title"] == "Argus" and cfg["mount"] == sn.DEFAULTS["mount"]
     assert [(p["name"], p["status"]) for p in cfg["projects"]] == [("proj", False), ("I", True)]
     assert cfg["projects"][0]["path"] == Path.home() / "a" / "proj"

@@ -1,4 +1,4 @@
-# Argus (工作站看板)
+# Argus
 
 Named after Argus Panoptes, the hundred-eyed watchman of Greek myth: it watches every session and job and calls
 the owner when one needs them.

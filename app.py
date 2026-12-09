@@ -35,7 +35,7 @@ REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
 DONE_NOTIFY_MINUTES = 3     # a finished turn is announced only when it ran at least this long
 APP_ID = "argus"
 LEGACY_IDS = ("workbench-board", "lab-board")   # earlier names: launchers to remove, settings to carry over
-TITLE = ["工作站看板"]             # from the config's "title"
+TITLE = ["Argus"]             # from the config's "title"
 
 STATE = {"done": ("完成", "ok"), "failed": ("失敗", "bad"), "running": ("執行中", "warn"), "queued": ("排隊中", ""),
          "cancelled": ("已取消", ""), "blocked": ("被擋住", "bad")}
