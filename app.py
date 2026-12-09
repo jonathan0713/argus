@@ -45,6 +45,7 @@ KIND = {"failed_job": ("工作失敗", "bad"), "stale_pr": ("PR 待合併", "war
 LEVEL = {"attention": ("等你介入", "warn"), "done": ("完成", "info"), "waiting": ("有初步回覆，工作還在跑", "info"),
          "running": ("執行中", "muted"),
          "idle": ("閒置", "muted")}
+NEEDS_ROWS = 6                  # 需要你處理 is this many session lines high; more scroll (owner, 2026-12-09)
 SEEN: set[tuple] = set()        # (session, level, since) the owner has hovered: its line stops blinking
 BLINK_MS = 650
 ASKS = {"AskUserQuestion": "在等你回答問題", "ExitPlanMode": "在等你核准計畫"}
@@ -1080,7 +1081,7 @@ def run_app(a) -> int:
             scroll.setWidget(self.departures)
             box.addWidget(scroll, 1)
             left.addWidget(frame, 2)
-            frame, box = card()
+            reading_frame, box = card()
             self.reading = QtWidgets.QVBoxLayout()
             self.reading.setSpacing(px(3))
             holder = QtWidgets.QWidget()
@@ -1089,7 +1090,7 @@ def run_app(a) -> int:
             scroll.setWidgetResizable(True)
             scroll.setWidget(holder)
             box.addWidget(scroll, 1)
-            left.addWidget(frame, 3)
+            left.addWidget(reading_frame, 3)
             cols.addLayout(left, 5)
 
             right = QtWidgets.QVBoxLayout()
@@ -1103,11 +1104,11 @@ def run_app(a) -> int:
             self.needs = QtWidgets.QVBoxLayout(holder)
             self.needs.setContentsMargins(0, 4, 6, 0)
             self.needs.setSpacing(px(2))
-            scroll = QtWidgets.QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setWidget(holder)
-            box.addWidget(scroll, 1)
-            right.addWidget(frame, 1)
+            self.needs_scroll = QtWidgets.QScrollArea()          # about six lines high; more lines scroll
+            self.needs_scroll.setWidgetResizable(True)
+            self.needs_scroll.setWidget(holder)
+            box.addWidget(self.needs_scroll)
+            right.addWidget(frame)
             frame, box = card()
             box.addWidget(text("今天", "caps"))
             self.stats = QtWidgets.QGridLayout()
@@ -1123,8 +1124,8 @@ def run_app(a) -> int:
             head.addWidget(self.bars_note)
             box.addLayout(head)
             self.bars = Bars()
-            box.addWidget(self.bars)
-            right.addWidget(frame)
+            box.addWidget(self.bars, 1)
+            right.addWidget(frame, 1)                            # the room 需要你處理 no longer takes
             cols.addLayout(right, 4)
             return page
 
@@ -1352,6 +1353,8 @@ def run_app(a) -> int:
             if not sessions:
                 self.needs.addWidget(text("目前沒有 session 需要你處理。", "sub"))
             self.needs.addStretch(1)
+            row_h = self.cards[0].sizeHint().height() if self.cards else px(43)
+            self.needs_scroll.setFixedHeight(NEEDS_ROWS * row_h + (NEEDS_ROWS - 1) * px(2) + 6)
             self.show_reading(data.get("feeds") or {}, now)
             clear(self.stats)
             for i, (name, value, bad) in enumerate(tiles(data)):
