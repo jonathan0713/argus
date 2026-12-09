@@ -120,3 +120,7 @@ def test_notices_only_on_change_and_long_turns():
     assert app.notices({"s1": "running"}, [long_turn]) == [("low", "完成了", "lab　訓練 A（跑了 10 分鐘）")]
     assert app.notices({"s1": "running"}, [card("done", turn_started=1000.0 - 30)]) == []   # a short answer: quiet
     assert app.notices({}, [card("error")]) == []                                        # jobq announces failures
+
+
+def test_a_session_open_before_the_hook_shows_at_its_next_tool_call(tmp_path):
+    assert hook.record(ev("PostToolUse", tool_name="Bash"), tmp_path, now=5)["state"] == "running"

@@ -33,7 +33,8 @@ def new_state(ev: dict, current: str) -> str | None:
     if name == "PreToolUse":
         return "needs_you" if ev.get("tool_name") in ASKS else None
     if name == "PostToolUse":
-        return "running" if current in ("needs_you", "done", "idle") else None   # an answered prompt: work goes on
+        # an answered prompt, or a session that was already open when the hook was installed: work goes on
+        return "running" if current in ("needs_you", "done", "idle", "") else None
     if name == "Notification":
         kind = str(ev.get("notification_type") or "")
         msg = str(ev.get("message") or "").lower()
