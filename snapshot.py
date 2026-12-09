@@ -205,6 +205,54 @@ def gpu_free_gb() -> float | None:
     return round(int(out[0]) / 1024, 1) if out and out[0].isdigit() else None
 
 
+GPU_HOT_C = 85          # when the driver does not say how far the GPU is from slowing down
+GPU_MARGIN_C = 5        # hot when the GPU is this close to the temperature where it slows itself down
+CPU_MARGIN_C = 5        # hot when the CPU package is this close to its critical temperature
+HWMON = Path("/sys/class/hwmon")
+
+
+def _milli(path: Path) -> float | None:
+    try:
+        return int(path.read_text().strip()) / 1000
+    except (OSError, ValueError):
+        return None
+
+
+def temperatures(hwmon: Path = HWMON, smi: str | None = None) -> list[dict]:
+    """GPU, CPU package and SSD temperatures, each with the threshold it is held to and whether it is past it:
+    the GPU within GPU_MARGIN_C of its slowdown temperature (nvidia-smi's tlimit is the margin left), the CPU
+    within CPU_MARGIN_C of its critical temperature, an SSD at or past its own warning temperature (max)."""
+    out = []
+    smi = run("nvidia-smi", "--query-gpu=temperature.gpu,temperature.gpu.tlimit",
+              "--format=csv,noheader,nounits") if smi is None else smi
+    for i, line in enumerate(l for l in smi.splitlines() if l.strip()):
+        parts = [x.strip() for x in line.split(",")]
+        if not parts[0].isdigit():
+            continue
+        c = int(parts[0])
+        margin = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else None
+        limit = c + margin - GPU_MARGIN_C if margin is not None else GPU_HOT_C
+        out.append({"name": "GPU" if i == 0 else f"GPU {i}", "c": c, "limit": limit, "hot": c >= limit})
+    ssd = 0
+    for h in sorted(hwmon.glob("hwmon*")) if hwmon.is_dir() else []:
+        try:
+            name = (h / "name").read_text().strip()
+        except OSError:
+            continue
+        c = _milli(h / "temp1_input")
+        if c is None:
+            continue
+        if name in ("coretemp", "k10temp", "zenpower"):
+            limit = (_milli(h / "temp1_crit") or 100) - CPU_MARGIN_C
+            out.append({"name": "CPU", "c": round(c), "limit": round(limit), "hot": c >= limit})
+        elif name == "nvme":
+            ssd += 1
+            limit = _milli(h / "temp1_max")
+            if limit:
+                out.append({"name": f"SSD {ssd}", "c": round(c), "limit": round(limit), "hot": c >= limit})
+    return out
+
+
 def ram_free_gb() -> float | None:
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemAvailable:"):
@@ -516,7 +564,10 @@ def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, sl
                            desktop_ids())
     claimed = frozenset((r["project"], b) for r in sessions for b in r["branches"])
     summary.update({f"sessions_{lv}": sum(r["level"] == lv for r in sessions) for lv in LEVEL_ORDER})
-    return {"summary": [summary], "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
+    temps = temperatures()
+    summary["gpu_c"] = next((t["c"] for t in temps if t["name"] == "GPU"), None)
+    summary["hot"] = sum(t["hot"] for t in temps)
+    return {"summary": [summary], "temps": temps, "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
             "lines": lines, "sessions": sessions,
             "attention": attention_rows(jobs, prs, branches, decisions, now, claimed)}
 

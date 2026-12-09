@@ -215,3 +215,36 @@ def test_config_fills_defaults_names_projects_and_marks_status(tmp_path):
     assert cfg["title"] == "Argus" and cfg["mount"] == sn.DEFAULTS["mount"]
     assert [(p["name"], p["status"]) for p in cfg["projects"]] == [("proj", False), ("I", True)]
     assert cfg["projects"][0]["path"] == Path.home() / "a" / "proj"
+
+
+def _hwmon(root, name, c, **limits):
+    h = root / f"hwmon{len(list(root.iterdir()))}"
+    h.mkdir()
+    (h / "name").write_text(name + "\n")
+    (h / "temp1_input").write_text(str(int(c * 1000)))
+    for key, value in limits.items():
+        (h / f"temp1_{key}").write_text(str(int(value * 1000)))
+
+
+def test_temperatures_hold_each_part_to_its_own_threshold(tmp_path):
+    _hwmon(tmp_path, "coretemp", 69, crit=100)
+    _hwmon(tmp_path, "nvme", 84, max=83.85)
+    _hwmon(tmp_path, "acpitz", 28)
+    temps = sn.temperatures(tmp_path, smi="48, 40\n")          # 48 °C, 40 °C before it slows down
+    assert temps == [{"name": "GPU", "c": 48, "limit": 83, "hot": False},
+                     {"name": "CPU", "c": 69, "limit": 95, "hot": False},
+                     {"name": "SSD 1", "c": 84, "limit": 84, "hot": True}]
+    assert sn.temperatures(tmp_path / "none", smi="86, [N/A]\n")[0]["hot"]        # no margin: 85 °C is hot
+    assert sn.temperatures(tmp_path / "none", smi="") == []                       # no GPU, no sensors
+
+
+def test_heat_is_said_first_and_announced_once():
+    import app
+    data = {**SNAP, "temps": [{"name": "GPU", "c": 84, "limit": 83, "hot": True},
+                              {"name": "CPU", "c": 60, "limit": 95, "hot": False}]}
+    assert app.hot_lines(data) == ["GPU 84°C，超過警戒 83°C"]
+    assert app.headline(data, 0).startswith("溫度警報：GPU 84°C，超過警戒 83°C。")
+    assert app.attention_counts(data)[0] == ("溫度過高", 1, "bad")
+    assert app.hot_notices(None, data) == ([], {"GPU"})                              # first read: no notice
+    assert app.hot_notices(set(), data) == ([("critical", "溫度過高", "GPU 84°C，超過警戒 83°C")], {"GPU"})
+    assert app.hot_notices({"GPU"}, data)[0] == []                                   # still hot: said already

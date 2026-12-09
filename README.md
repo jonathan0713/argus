@@ -68,7 +68,9 @@ the app's own id comes from its records in `~/.config/Claude/claude-code-session
 and the click opens its details instead). ▸ opens a few lines below it with its running and queued jobs (jobq's `session` field says
 who queued what), its failures (a click opens the log) and its branch when the branch is over a day unpushed.
 Hovering a line outlines its jobs on the left, and hovering a job outlines its session. × stops following a session (`dismissed.json` in the same folder, the one thing the board
-writes); the next event in that session brings it back. A yellow or blue line blinks its outline until the owner hovers it; the session's next event makes it blink
+writes); the next event in that session brings it back. Temperatures (nvidia-smi and /sys/class/hwmon): the GPU within 5 °C of where it slows itself down, the CPU
+package within 5 °C of its critical temperature, or an SSD past its own warning temperature puts a red line at the
+top of 需要你處理, opens the headline with 溫度警報 and sends one critical desktop notice. A yellow or blue line blinks its outline until the owner hovers it; the session's next event makes it blink
 again. Failed jobs and branches that belong to no session are not listed here (owner, 2026-12-09: 其他 went
 unread); the 工作 and 分支與 PR pages and the tiles still show them.
 

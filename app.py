@@ -99,9 +99,11 @@ def headline(data: dict, now: float) -> str:
         first = f"目前沒有工作在跑，但有 {s['queued']} 個在排隊（在等資源或等前一步）。"
     else:
         first = "佇列是空的，GPU 現在可以用。"
-    needs = [f"{n} 個{' ' if label[:1].isascii() else ''}{label}" for label, n, _ in attention_counts(data)]
+    needs = [f"{n} 個{' ' if label[:1].isascii() else ''}{label}" for label, n, _ in attention_counts(data)
+             if label != "溫度過高"]
     second = ("需要你看的：" + "、".join(needs) + "。") if needs else "沒有 session 在等你。"
-    return first + second
+    heat = "".join(f"{line}。" for line in hot_lines(data))
+    return (f"溫度警報：{heat}" if heat else "") + first + second
 
 
 def last_done(data: dict) -> str:
@@ -241,7 +243,7 @@ def attention_counts(data: dict) -> list[tuple[str, int, str]]:
     """(label, how many, tone) per session level that needs the owner, zero counts left out. Unpushed branches,
     failed jobs and STATUS decisions are not counted here (owner, 2026-12-09: 其他 went unread); their pages and the
     tiles still show them."""
-    out = []
+    out = [("溫度過高", len(hot_lines(data)), "bad")] if hot_lines(data) else []
     for level in ("attention", "done"):
         n = sum(r["level"] == level for r in data.get("sessions", []))
         if n:
@@ -279,7 +281,23 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
     return [("24 小時內失敗", s["failed_24h"], s["failed_24h"] > 0), ("24 小時內完成", s["done_24h"], False),
             ("未推送的分支", s["unpushed_branches"], False), ("開啟中的 PR", s["open_prs"], False),
             *([("STATUS 未收進", s["status_pending"], s["status_pending"] > 0)] if s.get("status_kept", True) else []),
-            ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False)]
+            ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False),
+            ("GPU 溫度 °C", s.get("gpu_c"), any(t["hot"] and t["name"].startswith("GPU") for t in data.get("temps", [])))]
+
+
+def hot_lines(data: dict) -> list[str]:
+    """One line per part past its temperature threshold, for the top of 需要你處理."""
+    return [f"{t['name']} {t['c']}°C，超過警戒 {t['limit']}°C" for t in data.get("temps", []) if t["hot"]]
+
+
+def hot_notices(prev: set[str] | None, data: dict) -> tuple[list[tuple[str, str, str]], set[str]]:
+    """A critical desktop notice when a part becomes too hot (not on the first read, not again while it stays hot)."""
+    hot = {t["name"] for t in data.get("temps", []) if t["hot"]}
+    if prev is None:
+        return [], hot
+    out = [("critical", "溫度過高", line) for t, line in
+           zip([t for t in data.get("temps", []) if t["hot"]], hot_lines(data)) if t["name"] not in prev]
+    return out, hot
 
 
 # ---------------------------------------------------------------- launcher
@@ -948,6 +966,7 @@ def run_app(a) -> int:
             self.setWindowTitle(TITLE[0])
             self.data = None
             self.levels = None          # session id -> level at the last read, for the desktop notices
+            self.hot = None             # parts too hot at the last read
             self.cards = []
             self.expanded = set()       # sessions whose details the owner opened, kept across reads
             self.phase = False
@@ -1265,6 +1284,10 @@ def run_app(a) -> int:
                 c.dismissed.connect(self.dismiss)
                 self.cards.append(c)
                 self.needs.addWidget(c)
+            for line in hot_lines(data):
+                w = text(f"● {line}")
+                w.setStyleSheet(f"color: {C['bad']}; font-weight: 700; padding-left: {px(10)}px;")
+                self.needs.insertWidget(0, w)
             if not sessions:
                 self.needs.addWidget(text("目前沒有 session 需要你處理。", "sub"))
             self.needs.addStretch(1)
@@ -1276,7 +1299,8 @@ def run_app(a) -> int:
                 number.setToolTip({"STATUS 未收進": "有結果已經 commit，但 STATUS 頁還沒寫進去的 commit 數",
                                    "未推送的分支": "超過一天還沒推上 GitHub 的分支數",
                                    "DATA 用量 %": "DATA 磁碟已使用的比例；85 % 以上會變紅",
-                                   "GPU 可用 G": "現在 GPU 還空著的記憶體；訓練大約需要 14 G"}.get(name, name))
+                                   "GPU 可用 G": "現在 GPU 還空著的記憶體；訓練大約需要 14 G",
+                                   "GPU 溫度 °C": "GPU 現在的溫度；離它自己降頻的溫度不到 5 °C 時變紅並通知"}.get(name, name))
                 if bad:
                     number.setStyleSheet(f"color: {C['bad']}")
                 cell.addWidget(number)
@@ -1292,6 +1316,9 @@ def run_app(a) -> int:
             for urgency, summary, body in notices(self.levels, sessions):
                 self.notify(urgency, summary, body)
             self.levels = {r["id"]: r["level"] for r in sessions}
+            heat, self.hot = hot_notices(self.hot, data)
+            for urgency, summary, body in heat:
+                self.notify(urgency, summary, body)
             s = data["summary"][0]
             kind = ("attention" if s.get("sessions_attention") else "running" if s["running"]
                     else "failed" if s["failed_24h"] else "idle")
