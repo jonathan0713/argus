@@ -33,3 +33,25 @@ def test_the_page_serves_its_view_and_nothing_else():
 def test_every_interface_is_refused(host):
     with pytest.raises(ValueError):
         web.serve(web.Board(), host, 0)
+
+
+def test_the_app_tries_again_while_the_address_is_missing(monkeypatch):
+    import app
+    calls, timers = [], []
+
+    def serve(board, host, port):
+        calls.append(host)
+        if len(calls) < 3:
+            raise OSError(99, "Cannot assign requested address")
+
+    class Window:
+        data, web_board = None, None
+
+    monkeypatch.setattr(app.web, "serve", serve)
+    monkeypatch.setattr(app.QtCore.QTimer, "singleShot", lambda ms, fn: timers.append(fn))
+    w = Window()
+    app.start_web(w, {"host": "100.1.2.3"})
+    assert w.web_board is None and len(timers) == 1
+    timers.pop()()
+    timers.pop()()
+    assert len(calls) == 3 and w.web_board is not None and timers == []

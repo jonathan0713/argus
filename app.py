@@ -1646,13 +1646,7 @@ def run_app(a) -> int:
     second.start(1000)
     site = a.cfg.get("web") or {}
     if site.get("host"):                                         # the phone page, on the one address named
-        try:
-            window.web_board = web.Board()
-            web.serve(window.web_board, site["host"], site.get("port", 8765))
-            print(f"phone page: http://{site['host']}:{site.get('port', 8765)}/")
-        except (OSError, ValueError) as exc:
-            window.web_board = None
-            print(f"phone page not started: {exc}")
+        start_web(window, site)
     QtNetwork.QLocalServer.removeServer(channel)                 # a stale socket left by a crash
     server = QtNetwork.QLocalServer()
     server.newConnection.connect(lambda: window.on_command(server))
@@ -1663,6 +1657,30 @@ def run_app(a) -> int:
     thread.quit()
     thread.wait()
     return code
+
+
+WEB_RETRY_SECONDS = 30
+
+
+def start_web(window, site: dict, attempt: int = 1) -> None:
+    """Serve the phone page; while its address is not there yet (at login Argus can start before Tailscale has its
+    address, owner 2026-12-11), try again every WEB_RETRY_SECONDS. Each outcome goes to the log (journalctl)."""
+    host, port = site["host"], site.get("port", 8765)
+    board = web.Board()
+    try:
+        web.serve(board, host, port)
+    except ValueError as exc:                                    # an every-interface host: never retried
+        print(f"phone page not started: {exc}", flush=True)
+        return
+    except OSError as exc:
+        if attempt == 1 or attempt % 20 == 0:
+            print(f"phone page not started yet ({exc}); trying again every {WEB_RETRY_SECONDS} s", flush=True)
+        QtCore.QTimer.singleShot(WEB_RETRY_SECONDS * 1000, lambda: start_web(window, site, attempt + 1))
+        return
+    if window.data:
+        board.set(phone_view(window.data, time.time()))
+    window.web_board = board
+    print(f"phone page: http://{host}:{port}/" + (f" (after {attempt} tries)" if attempt > 1 else ""), flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
