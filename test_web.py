@@ -48,7 +48,8 @@ def test_the_app_tries_again_while_the_address_is_missing(monkeypatch):
         data, web_board = None, None
 
     monkeypatch.setattr(app.web, "serve", serve)
-    monkeypatch.setattr(app.QtCore.QTimer, "singleShot", lambda ms, fn: timers.append(fn))
+    from PyQt5 import QtCore
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda ms, fn: timers.append(fn))
     w = Window()
     app.start_web(w, {"host": "100.1.2.3"})
     assert w.web_board is None and len(timers) == 1
