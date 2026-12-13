@@ -205,10 +205,13 @@ def gpu_free_gb() -> float | None:
     return round(int(out[0]) / 1024, 1) if out and out[0].isdigit() else None
 
 
-GPU_HOT_C = 85          # when the driver does not say how far the GPU is from slowing down
-GPU_MARGIN_C = 5        # hot when the GPU is this close to the temperature where it slows itself down
-CPU_MARGIN_C = 5        # hot when the CPU package is this close to its critical temperature
+GPU_HOT_C = 83          # the GPU's own reading (the one on the board) at or past this is too hot
+CPU_MARGIN_C = 5        # the CPU package this close to its critical temperature is too hot
+HEAT_HOLD_SECONDS = 25  # past its limit this long counts as hot: two reads 30 s apart, not one blip
 HWMON = Path("/sys/class/hwmon")
+GPU_TEMP_QUERY = ("--query-gpu=temperature.gpu", "--format=csv,noheader,nounits")
+GPU_SLOW_QUERY = ("--query-gpu=clocks_event_reasons_counters.sw_thermal_slowdown,"
+                  "clocks_event_reasons_counters.hw_thermal_slowdown", "--format=csv,noheader,nounits")
 
 
 def _milli(path: Path) -> float | None:
@@ -218,21 +221,33 @@ def _milli(path: Path) -> float | None:
         return None
 
 
-def temperatures(hwmon: Path = HWMON, smi: str | None = None) -> list[dict]:
-    """GPU, CPU package and SSD temperatures, each with the threshold it is held to and whether it is past it:
-    the GPU within GPU_MARGIN_C of its slowdown temperature (nvidia-smi's tlimit is the margin left), the CPU
-    within CPU_MARGIN_C of its critical temperature, an SSD at or past its own warning temperature (max)."""
+def _slow_us(line: str) -> int | None:
+    """Microseconds the GPU has spent slowed down for heat since the driver loaded (software plus hardware), from
+    one line of GPU_SLOW_QUERY; None when the driver does not say."""
+    parts = [x.strip() for x in line.split(",")]
+    return sum(int(x) for x in parts) if parts and all(x.isdigit() for x in parts) else None
+
+
+def temperatures(hwmon: Path = HWMON, smi: str | None = None, slow: str | None = None) -> list[dict]:
+    """GPU, CPU package and SSD temperatures, each with the limit it is held to and whether this read is past it
+    (`over`): the GPU at or past GPU_HOT_C, the CPU within CPU_MARGIN_C of its critical temperature, an SSD at or past
+    its own warning temperature (max). The GPU also carries `slow_us`, the driver's count of time slowed down for
+    heat. Whether a part counts as hot is confirm_temps's call, over two reads.
+
+    The GPU used to be held to nvidia-smi's tlimit (the margin left before it slows down); on the RTX 5070 Ti that
+    margin is not measured on the reading the board shows and swings 12-21 °C at one steady 67 °C, so the alert fired
+    on a blip and said things like "69°C, past 69°C"."""
     out = []
-    smi = run("nvidia-smi", "--query-gpu=temperature.gpu,temperature.gpu.tlimit",
-              "--format=csv,noheader,nounits") if smi is None else smi
+    smi = run("nvidia-smi", *GPU_TEMP_QUERY) if smi is None else smi
+    slow = run("nvidia-smi", *GPU_SLOW_QUERY) if slow is None else slow
+    counts = [_slow_us(line) for line in slow.splitlines() if line.strip()]
     for i, line in enumerate(l for l in smi.splitlines() if l.strip()):
-        parts = [x.strip() for x in line.split(",")]
-        if not parts[0].isdigit():
+        first = line.split(",")[0].strip()
+        if not first.isdigit():
             continue
-        c = int(parts[0])
-        margin = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else None
-        limit = c + margin - GPU_MARGIN_C if margin is not None else GPU_HOT_C
-        out.append({"name": "GPU" if i == 0 else f"GPU {i}", "c": c, "limit": limit, "hot": c >= limit})
+        c = int(first)
+        out.append({"name": "GPU" if i == 0 else f"GPU {i}", "c": c, "limit": GPU_HOT_C, "over": c >= GPU_HOT_C,
+                    "slow_us": counts[i] if i < len(counts) else None})
     ssd = 0
     for h in sorted(hwmon.glob("hwmon*")) if hwmon.is_dir() else []:
         try:
@@ -244,12 +259,32 @@ def temperatures(hwmon: Path = HWMON, smi: str | None = None) -> list[dict]:
             continue
         if name in ("coretemp", "k10temp", "zenpower"):
             limit = (_milli(h / "temp1_crit") or 100) - CPU_MARGIN_C
-            out.append({"name": "CPU", "c": round(c), "limit": round(limit), "hot": c >= limit})
+            out.append({"name": "CPU", "c": round(c), "limit": round(limit), "over": c >= limit})
         elif name == "nvme":
             ssd += 1
             limit = _milli(h / "temp1_max")
             if limit:
-                out.append({"name": f"SSD {ssd}", "c": round(c), "limit": round(limit), "hot": c >= limit})
+                out.append({"name": f"SSD {ssd}", "c": round(c), "limit": round(limit), "over": c >= limit})
+    return out
+
+
+def confirm_temps(prev: list[dict] | None, temps: list[dict], now: float) -> list[dict]:
+    """The reads of temperatures() tied to the read before (`prev`, as this function returned it; None on the first
+    read). A part is `hot` once it has been past its limit at every read for HEAT_HOLD_SECONDS (`over_since` is when
+    that run of reads began), so one read past it never counts, nor two reads a second apart. A GPU whose slowdown
+    count rose since the read before carries `slowed_s`, the seconds it spent slowed down for heat in between: that
+    happened over the whole interval, so it is said at once."""
+    before = {t["name"]: t for t in prev or []}
+    out = []
+    for t in temps:
+        p = before.get(t["name"], {})
+        since = (p.get("over_since") or now) if t["over"] else None
+        row = {**t, "over_since": since, "hot": since is not None and now - since >= HEAT_HOLD_SECONDS}
+        if "slow_us" in t:
+            a, b = p.get("slow_us"), t["slow_us"]
+            gained = b - a if a is not None and b is not None and b > a else 0  # a driver reload restarts the count
+            row["slowed"], row["slowed_s"] = gained > 0, round(gained / 1e6, 1)
+        out.append(row)
     return out
 
 
@@ -577,10 +612,11 @@ def attention_rows(jobs: list[dict], prs: list[dict], branches: list[dict], deci
 
 
 def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, slow: dict | None = None,
-             state_dir: Path = AGENT_STATE) -> dict:
+             state_dir: Path = AGENT_STATE, prev_temps: list[dict] | None = None) -> dict:
     """`projects` as load_config gives them (a bare path means one project that keeps a STATUS). `slow` carries the
     branch and PR rows of an earlier snapshot, for a caller that refreshes every minute and asks git and GitHub less
-    often."""
+    often. `prev_temps` is the last snapshot's "temps", for a caller that reads again and again: without it no part
+    is hot yet (that takes two reads)."""
     if isinstance(projects, Path):
         projects = [{"name": projects.name, "path": projects, "status": True}]
     jobs = load_jobs(qdir)
@@ -639,9 +675,9 @@ def snapshot(projects: list[dict] | Path, qdir: Path, mount: str, now: float, sl
     claimed = frozenset((r["project"], b) for r in sessions for b in r["branches"])
     summary.update({f"sessions_{lv}": sum(r["level"] == lv for r in sessions) for lv in LEVEL_ORDER})
     stuck = stuck_rows(jobs, qdir, now)
-    temps = temperatures()
+    temps = confirm_temps(prev_temps, temperatures(), now)
     summary["gpu_c"] = next((t["c"] for t in temps if t["name"] == "GPU"), None)
-    summary["hot"] = sum(t["hot"] for t in temps)
+    summary["hot"] = sum(t["hot"] or t.get("slowed", False) for t in temps)
     summary["stuck"] = len(stuck)
     return {"summary": [summary], "temps": temps, "stuck": stuck, "schedule": plan, "jobs": job_rows(jobs, now), "usage": usage, "branches": branches, "prs": prs,
             "lines": lines, "sessions": sessions,

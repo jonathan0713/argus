@@ -293,7 +293,8 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
             ("未推送的分支", s["unpushed_branches"], False), ("開啟中的 PR", s["open_prs"], False),
             *([("STATUS 未收進", s["status_pending"], s["status_pending"] > 0)] if s.get("status_kept", True) else []),
             ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False),
-            ("GPU 溫度 °C", s.get("gpu_c"), any(t["hot"] and t["name"].startswith("GPU") for t in data.get("temps", [])))]
+            ("GPU 溫度 °C", s.get("gpu_c"), any((t["hot"] or t.get("slowed")) and t["name"].startswith("GPU")
+                                              for t in data.get("temps", [])))]
 
 
 def phone_view(data: dict, now: float) -> dict:
@@ -350,19 +351,31 @@ def stuck_notices(prev: set[str] | None, data: dict) -> tuple[list[tuple[str, st
     return out, keys
 
 
+def hot_items(data: dict) -> list[tuple[str, str, str]]:
+    """(key, notice title, line) per part past its limit over two reads (snapshot.confirm_temps), and per GPU that
+    slowed itself down for heat since the read before."""
+    out = []
+    for t in data.get("temps", []):
+        if t["hot"]:
+            out.append((t["name"], "溫度過高", f"{t['name']} {t['c']}°C，超過警戒 {t['limit']}°C"))
+        if t.get("slowed"):
+            took = f"累計 {t['slowed_s']} 秒" if t["slowed_s"] >= 0.1 else "不到 0.1 秒"
+            out.append((f"{t['name']} 降速", "GPU 過熱降速", f"{t['name']} 因過熱自動降速，上次讀取後{took}"))
+    return out
+
+
 def hot_lines(data: dict) -> list[str]:
-    """One line per part past its temperature threshold, for the top of 需要你處理."""
-    return [f"{t['name']} {t['c']}°C，超過警戒 {t['limit']}°C" for t in data.get("temps", []) if t["hot"]]
+    """One line per heat alert, for the top of 需要你處理."""
+    return [line for _key, _title, line in hot_items(data)]
 
 
 def hot_notices(prev: set[str] | None, data: dict) -> tuple[list[tuple[str, str, str]], set[str]]:
-    """A critical desktop notice when a part becomes too hot (not on the first read, not again while it stays hot)."""
-    hot = {t["name"] for t in data.get("temps", []) if t["hot"]}
+    """A critical desktop notice when a heat alert begins (not on the first read, not again while it lasts)."""
+    items = hot_items(data)
+    keys = {key for key, _title, _line in items}
     if prev is None:
-        return [], hot
-    out = [("critical", "溫度過高", line) for t, line in
-           zip([t for t in data.get("temps", []) if t["hot"]], hot_lines(data)) if t["name"] not in prev]
-    return out, hot
+        return [], keys
+    return [("critical", title, line) for key, title, line in items if key not in prev], keys
 
 
 # ---------------------------------------------------------------- launcher
@@ -494,6 +507,7 @@ def run_app(a) -> int:
         def __init__(self):
             super().__init__()
             self.slow, self.slow_at = None, 0.0
+            self.temps = None           # the last read's temperatures: a part is hot only over two reads
             self.feeds = feeds.cached()
 
         @QtCore.pyqtSlot()
@@ -501,7 +515,8 @@ def run_app(a) -> int:
             now = time.time()
             try:
                 slow = self.slow if now - self.slow_at < SLOW_SECONDS else None
-                data = sn.snapshot(a.cfg["projects"], a.jobq_dir, a.cfg["mount"], now, slow=slow)
+                data = sn.snapshot(a.cfg["projects"], a.jobq_dir, a.cfg["mount"], now, slow=slow, prev_temps=self.temps)
+                self.temps = data["temps"]
                 if slow is None:
                     self.slow, self.slow_at = {"prs": data["prs"], "branches": data["branches"]}, now
                 data["_ts"] = now
@@ -1542,7 +1557,8 @@ def run_app(a) -> int:
                                    "未推送的分支": "超過一天還沒推上 GitHub 的分支數",
                                    "DATA 用量 %": "DATA 磁碟已使用的比例；85 % 以上會變紅",
                                    "GPU 可用 G": "現在 GPU 還空著的記憶體；訓練大約需要 14 G",
-                                   "GPU 溫度 °C": "GPU 現在的溫度；離它自己降頻的溫度不到 5 °C 時變紅並通知"}.get(name, name))
+                                   "GPU 溫度 °C": f"GPU 現在的溫度；連續 30 秒在 {sn.GPU_HOT_C} °C 以上，"
+                                                  "或驅動回報它因過熱自動降速時，變紅並通知"}.get(name, name))
                 if bad:
                     number.setStyleSheet(f"color: {C['bad']}")
                 cell.addWidget(number)

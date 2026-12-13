@@ -90,9 +90,12 @@ cap) in the last 12 hours while jobs after it are blocked, is a red line at the 
 how long, what it blocks and which processes hold the GPU; the headline opens with 排程卡住 and one critical desktop
 notice (it stays on screen) is sent per job.
 
-Temperatures (nvidia-smi and /sys/class/hwmon): the GPU within 5 °C of where it slows itself down, the CPU
-package within 5 °C of its critical temperature, or an SSD past its own warning temperature puts a red line at the
-top of 需要你處理, opens the headline with 溫度警報 and sends one critical desktop notice. When a session starts waiting for the owner or finishes while the board is not the active window, a card also
+Temperatures (nvidia-smi and /sys/class/hwmon): the GPU at or past 83 °C, the CPU package within 5 °C of its
+critical temperature, or an SSD past its own warning temperature, at every read for 25 seconds (two reads, so one
+blip never counts), puts a red line at the top of 需要你處理, opens the headline with 溫度警報 and sends one
+critical desktop notice. So does a GPU that slowed itself down for heat since the read before (the driver's
+thermal-slowdown counters). The GPU is not held to nvidia-smi's tlimit margin: on the RTX 5070 Ti it swings
+12-21 °C at one steady temperature. When a session starts waiting for the owner or finishes while the board is not the active window, a card also
 floats at the top right of the screen over every window, without taking the keyboard: a click opens the conversation
 (or the board), × closes it, and it leaves by itself once the session moves on or the board comes to the front. A yellow or blue line blinks its outline until the owner hovers it; the session's next event makes it blink
 again. Failed jobs and branches that belong to no session are not listed here (owner, 2026-12-09: 其他 went

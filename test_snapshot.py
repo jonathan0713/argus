@@ -230,12 +230,50 @@ def test_temperatures_hold_each_part_to_its_own_threshold(tmp_path):
     _hwmon(tmp_path, "coretemp", 69, crit=100)
     _hwmon(tmp_path, "nvme", 84, max=83.85)
     _hwmon(tmp_path, "acpitz", 28)
-    temps = sn.temperatures(tmp_path, smi="48, 40\n")          # 48 °C, 40 °C before it slows down
-    assert temps == [{"name": "GPU", "c": 48, "limit": 83, "hot": False},
-                     {"name": "CPU", "c": 69, "limit": 95, "hot": False},
-                     {"name": "SSD 1", "c": 84, "limit": 84, "hot": True}]
-    assert sn.temperatures(tmp_path / "none", smi="86, [N/A]\n")[0]["hot"]        # no margin: 85 °C is hot
-    assert sn.temperatures(tmp_path / "none", smi="") == []                       # no GPU, no sensors
+    temps = sn.temperatures(tmp_path, smi="48\n", slow="1500, 200\n")       # slowed for heat 1.7 ms since boot
+    assert temps == [{"name": "GPU", "c": 48, "limit": 83, "over": False, "slow_us": 1700},
+                     {"name": "CPU", "c": 69, "limit": 95, "over": False},
+                     {"name": "SSD 1", "c": 84, "limit": 84, "over": True}]
+    assert sn.temperatures(tmp_path / "none", smi="83\n", slow="[N/A], [N/A]\n") == \
+        [{"name": "GPU", "c": 83, "limit": 83, "over": True, "slow_us": None}]           # the GPU's own 83 °C line
+    assert sn.temperatures(tmp_path / "none", smi="", slow="") == []                   # no GPU, no sensors
+
+
+def _gpu(c, slow_us=0):
+    return [{"name": "GPU", "c": c, "limit": 83, "over": c >= 83, "slow_us": slow_us}]
+
+
+def test_a_part_is_hot_only_after_two_reads_past_its_limit():
+    first = sn.confirm_temps(None, _gpu(84), 1000)
+    assert not first[0]["hot"]                                       # one read past it is a blip, not heat
+    soon = sn.confirm_temps(first, _gpu(84), 1001)                   # a session hook's read a second later
+    assert not soon[0]["hot"]
+    second = sn.confirm_temps(soon, _gpu(85), 1030)
+    assert second[0]["hot"] and second[0]["over_since"] == 1000
+    dip = sn.confirm_temps(sn.confirm_temps(None, _gpu(84), 0), _gpu(80), 30)
+    assert not dip[0]["hot"] and dip[0]["over_since"] is None        # back under the line: the run starts over
+    assert not sn.confirm_temps(dip, _gpu(84), 60)[0]["hot"]
+    assert not sn.confirm_temps(None, _gpu(90), 0)[0]["hot"]         # the first read never counts
+
+
+def test_a_gpu_slowed_for_heat_is_said_at_once():
+    import app
+    a = sn.confirm_temps(None, _gpu(70, 5_000_000), 0)
+    assert not a[0]["slowed"]                                        # first read: nothing to compare with
+    b = sn.confirm_temps(a, _gpu(70, 7_300_000), 30)
+    assert b[0]["slowed"] and b[0]["slowed_s"] == 2.3 and not b[0]["hot"]
+    assert not sn.confirm_temps(b, _gpu(70, 7_300_000), 60)[0]["slowed"]        # no new slowdown
+    assert not sn.confirm_temps(b, _gpu(70, 0), 60)[0]["slowed"]                # driver reloaded: count restarts
+    assert not sn.confirm_temps(b, _gpu(70, None), 60)[0]["slowed"]             # driver does not say
+    data = {**SNAP, "temps": b}
+    line = "GPU 因過熱自動降速，上次讀取後累計 2.3 秒"
+    assert app.hot_lines(data) == [line]
+    assert app.headline(data, 0).startswith(f"溫度警報：{line}。")
+    assert app.tiles(data)[-1] == ("GPU 溫度 °C", None, True)                   # the GPU tile turns red
+    assert app.hot_notices(set(), data) == ([("critical", "GPU 過熱降速", line)], {"GPU 降速"})
+    assert app.hot_notices({"GPU 降速"}, data)[0] == []                          # still slowing: said already
+    tiny = sn.confirm_temps(a, _gpu(70, 5_030_000), 30)
+    assert app.hot_lines({**SNAP, "temps": tiny}) == ["GPU 因過熱自動降速，上次讀取後不到 0.1 秒"]
 
 
 def test_heat_is_said_first_and_announced_once():
