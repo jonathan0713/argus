@@ -345,3 +345,15 @@ def test_the_phone_view_carries_the_boards_words_and_no_paths():
     assert v["news"] == [{"title": "GR00T N2", "url": "https://n/x", "note": "NVIDIA"}]
     text = json.dumps(v, ensure_ascii=False)
     assert "/home/x/secret" not in text and "claude://" not in text
+
+
+def test_a_failure_whose_blocked_step_was_run_again_is_no_longer_stuck(tmp_path):
+    now = 100_000.0
+    jobs = [_job("3474", "failed", ended=now - 600, reason="killed by memory cap"),
+            {**_job("3475", "blocked", blocked_by="3474"), "name": "photo"},
+            {**_job("3476", "blocked", blocked_by="3475"), "name": "prime"}]
+    assert [r["blocks"] for r in sn.stuck_rows(jobs, tmp_path, now, [])] == [["3475"]]
+    queued_again = jobs + [{**_job("3478", "queued"), "name": "photo"}]
+    assert sn.stuck_rows(queued_again, tmp_path, now, []) == []
+    failed_again = jobs + [{**_job("3478", "failed"), "name": "photo"}]
+    assert len(sn.stuck_rows(failed_again, tmp_path, now, [])) == 1             # the re-run failed too: still stuck

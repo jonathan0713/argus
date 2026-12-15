@@ -337,9 +337,16 @@ def stuck_rows(jobs: list[dict], qdir: Path, now: float, holders=None) -> list[d
     - failed: a job failed for lack of memory in the last STUCK_HOURS and jobs after it are blocked by it.
     Each says why, for how long, what it blocks, and who holds the GPU when the GPU is the reason."""
     busy = {j["lane"] for j in jobs if j["state"] == "running"}
+    # a blocked job counts until it is cancelled, retried, or queued again under its name (owner, 2026-12-16: a session
+    # re-ran the blocked step as a new job, it finished, and the alert stayed)
+    redone = {}
+    for j in jobs:
+        if j["state"] in ("queued", "running", "done") and str(j["id"]).isdigit():
+            redone[j["name"]] = max(redone.get(j["name"], 0), int(j["id"]))
     blocked = {}
     for j in jobs:
-        if j["state"] == "blocked" and j.get("blocked_by"):
+        if (j["state"] == "blocked" and j.get("blocked_by")
+                and not (str(j["id"]).isdigit() and redone.get(j["name"], 0) > int(j["id"]))):
             blocked.setdefault(j["blocked_by"], []).append(j["id"])
     out = []
     for j in jobs:
