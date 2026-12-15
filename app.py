@@ -1682,7 +1682,7 @@ def start_web(window, site: dict, attempt: int = 1) -> None:
     """Serve the phone page; while its address is not there yet (at login Argus can start before Tailscale has its
     address, owner 2026-12-11), try again every WEB_RETRY_SECONDS. Each outcome goes to the log (journalctl)."""
     from PyQt5 import QtCore
-    host, port = site["host"], site.get("port", 8765)
+    host, port = site["host"], site.get("port", 8780)
     board = web.Board()
     try:
         web.serve(board, host, port)

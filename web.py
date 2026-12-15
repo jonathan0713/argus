@@ -2,7 +2,7 @@
 2026-12-10: the Tailscale address, so only the owner's own devices reach it). GET / is the page (web/index.html),
 GET /data.json what it shows (app.phone_view); nothing else, no writes, no actions.
 
-Config: "web": {"host": "100.x.y.z", "port": 8765}. No "web" key, no server. A host of 0.0.0.0 or "" (every
+Config: "web": {"host": "100.x.y.z", "port": 8780}. No "web" key, no server. A host of 0.0.0.0 or "" (every
 interface, the LAN included) is refused: the page names sessions, branches and jobs.
 """
 from __future__ import annotations
