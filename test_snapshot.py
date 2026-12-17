@@ -1,6 +1,6 @@
 """Board snapshot tests: the pure parts (usage per day, STATUS parsing, what needs the owner, the config).
 
-kb and jobq come from the config's tools_dir (the user's config, else config.example.json)."""
+kb and jobq come from the config's tools_dir when it has them, else fallback.py."""
 import json
 import sys
 from datetime import datetime
@@ -147,11 +147,8 @@ def test_app_draws_without_a_display(tmp_path):
     except ImportError:
         pytest.skip("PyQt5 is not installed for this Python")
     (tmp_path / "jobq/jobs").mkdir(parents=True)
-    if sn.jobq is None:
-        pytest.skip("jobq and kb are not on this machine (tools_dir)")
-    tools = str(Path(sn.jobq.__file__).resolve().parent.parent)
-    cfg = tmp_path / "config.json"
-    cfg.write_text(json.dumps({"tools_dir": tools, "jobq_dir": str(tmp_path / "jobq"), "mount": str(tmp_path),
+    cfg = tmp_path / "config.json"                        # no tools_dir: the built-in fallback, as on a new machine
+    cfg.write_text(json.dumps({"jobq_dir": str(tmp_path / "jobq"), "mount": str(tmp_path),
                                "projects": [{"name": "here", "path": str(Path(__file__).parent)}]}))
     png = tmp_path / "board.png"
     env = {**__import__("os").environ, "QT_QPA_PLATFORM": "offscreen", "BOARD_OFFLINE": "1"}

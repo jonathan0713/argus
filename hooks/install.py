@@ -72,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.settings.exists():
         shutil.copy2(a.settings, backup)
         print(f"\nbacked up to {backup}")
+    a.settings.parent.mkdir(parents=True, exist_ok=True)          # a machine where Claude Code has no settings yet
     a.settings.write_text(json.dumps(after, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {a.settings}")
     return 0

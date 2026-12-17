@@ -15,8 +15,8 @@ Argus 只讀取。它從不啟動、停止或更改任何工作或 session。
 
 名字來自 Argus Panoptes，希臘神話中有一百隻眼睛的守望者。
 
-> **狀態：個人工具，照原樣開放。** 介面是繁體中文。佇列面板讀取 [jobq](#需求)，一個尚未公開的工作佇列，因此目前
-> 沒有它，這個儀表板無法在其他機器上執行。讓它變成可選，是[待辦](#待辦)的第一項。
+> **狀態：個人工具，照原樣開放。** 介面是繁體中文。它是圍繞一個工作佇列 jobq（未公開）寫的，沒有它也能用：見
+> [沒有 jobq 時](#沒有-jobq-時)。
 
 ## 你會看到什麼
 
@@ -63,8 +63,7 @@ Argus 只讀取。它從不啟動、停止或更改任何工作或 session。
   - `nvidia-smi`，用於 GPU 記憶體與溫度；
   - `git` 與 `gh`，用於分支與 pull request；
   - [Tailscale](https://tailscale.com)，用於手機網頁。
-- **jobq 與 kb。** 兩個輔助模組，`jobq.py`（工作佇列）與 `kb.py`（git 與 STATUS 的輔助函式）。Argus 從
-  `tools_dir` 匯入它們。它們目前還不在這個 repository 裡。
+- 其他都不需要：不安裝任何套件，除了可選的 Scholar Inbox key 之外也不需要任何帳號。
 
 ## 安裝
 
@@ -98,6 +97,22 @@ gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[
 
 最後一行會取代你的自訂快捷鍵清單。如果你已經有一些，請改為把 `$P` 加進現有的清單。
 
+## 沒有 jobq 時
+
+Argus 是和作者的兩個輔助模組一起寫的：`jobq.py`（工作佇列）與 `kb.py`（git 與 STATUS 的輔助函式）。`tools_dir`
+指向它們時，Argus 會使用它們；否則改用 `fallback.py` 裡自己較小的版本：
+
+| 面板 | 有 jobq 與 kb | 沒有它們 |
+|---|---|---|
+| Session、溫度告警、閱讀、手機網頁 | 完整 | 完整 |
+| 分支與 pull request | 完整 | 完整；squash 合併的分支可能顯示為未合併 |
+| 佇列 | jobq 的排程，用過去的執行時間估計 | 沒有佇列目錄時是空的；jobq 格式的目錄會得到一個依宣告分鐘數的較簡單排程 |
+| 工作卡住告警 | 完整 | 只在有 jobq 格式的佇列目錄時 |
+| STATUS 頁面 | 會讀取 | 不讀取 |
+
+jobq 格式的佇列目錄包含 `jobs/<id>.json`（欄位如 `id`、`name`、`state`、`lane`、`started`、`ended`、`expect_min`、
+`after`、`wait_reason`）與 `logs/<id>.log`。
+
 ## 設定
 
 設定檔在 `~/.config/argus/config.json`；設定 `$ARGUS_CONFIG` 可以改用其他路徑。`config.example.json` 是範本。
@@ -105,9 +120,9 @@ gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[
 | 鍵 | 內容 |
 |---|---|
 | `title` | 顯示在視窗、系統列與啟動器上的名稱。 |
-| `jobq_dir` | jobq 的佇列目錄。 |
-| `tools_dir` | 放 `jobq/jobq.py` 與 `kb/kb.py` 的目錄。 |
-| `mount` | 要顯示用量的資料碟。 |
+| `jobq_dir` | 可選：jobq 的佇列目錄。 |
+| `tools_dir` | 可選：放 `jobq/jobq.py` 與 `kb/kb.py` 的目錄。 |
+| `mount` | 要顯示用量的磁碟（預設 `/`）。 |
 | `projects` | 一份 `{"name", "path", "status"}` 清單。會顯示每個專案的分支與開啟中的 pull request。設 `"status": true` 時，也會讀取它的 `docs/STATUS.md`。 |
 | `web` | 可選：手機網頁的 `{"host", "port"}`。 |
 
@@ -162,12 +177,12 @@ Scholar Inbox API, RSS feeds, Hacker News (hourly) ─────────�
 python3 -m pytest -q
 ```
 
-測試不需要 GPU 也不需要網路。畫出整個視窗的那個測試，在沒有安裝 jobq 時會略過。
+測試不需要 GPU、網路，也不需要 jobq。
 
 ## 待辦
 
-- 讓 jobq 與 kb 變成可選，使儀表板只靠 session 面板與硬體面板也能執行。
 - 英文介面。
+- GNOME on X11 以外的桌面（浮動卡片與系統列在其他環境沒有測試過）。
 
 ## 授權
 

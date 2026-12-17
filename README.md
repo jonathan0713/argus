@@ -15,9 +15,8 @@ Argus only reads. It never starts, stops or changes a job or a session.
 
 The name comes from Argus Panoptes, the hundred-eyed watchman of Greek myth.
 
-> **Status: a personal tool, opened as is.** The interface is in Traditional Chinese. The queue panels read
-> [jobq](#requirements), a job queue that is not published yet, so the board does not run on another machine without
-> it today. Making it optional is the first item under [To do](#to-do).
+> **Status: a personal tool, opened as is.** The interface is in Traditional Chinese. It was built around one job
+> queue, jobq (not published), and works without it: see [Without jobq](#without-jobq).
 
 ## What you see
 
@@ -68,8 +67,7 @@ fetched at most once an hour.
   - `nvidia-smi`, for GPU memory and temperature;
   - `git` and `gh`, for branches and pull requests;
   - [Tailscale](https://tailscale.com), for the phone page.
-- **jobq and kb.** These are two helper modules, `jobq.py` (the job queue) and `kb.py` (git and STATUS helpers).
-  Argus imports them from `tools_dir`. They are not part of this repository yet.
+- Nothing else: no package is installed, and no account is needed apart from the optional Scholar Inbox key.
 
 ## Install
 
@@ -105,6 +103,23 @@ gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[
 The last line replaces your list of custom shortcuts. If you already have some, add `$P` to the existing list
 instead.
 
+## Without jobq
+
+Argus was written next to two helper modules of its author's, `jobq.py` (a job queue) and `kb.py` (git and STATUS
+helpers). When `tools_dir` points at them, Argus uses them; otherwise it uses its own smaller versions in
+`fallback.py`:
+
+| Panel | With jobq and kb | Without them |
+|---|---|---|
+| Sessions, alerts for temperature, reading, phone page | full | full |
+| Branches and pull requests | full | full; squash-merged branches may show as unmerged |
+| Queue | jobq's schedule, with estimates from past runs | empty without a queue directory; a directory in jobq's format gets a simpler schedule from declared minutes |
+| Stuck-job alerts | full | only with a queue directory in jobq's format |
+| STATUS pages | read | not read |
+
+A queue directory in jobq's format holds `jobs/<id>.json` (fields such as `id`, `name`, `state`, `lane`,
+`started`, `ended`, `expect_min`, `after`, `wait_reason`) and `logs/<id>.log`.
+
 ## Config
 
 The config lives at `~/.config/argus/config.json`; set `$ARGUS_CONFIG` to use another path.
@@ -113,9 +128,9 @@ The config lives at `~/.config/argus/config.json`; set `$ARGUS_CONFIG` to use an
 | Key | What |
 |---|---|
 | `title` | The name shown in the window, the tray and the launcher. |
-| `jobq_dir` | jobq's queue directory. |
-| `tools_dir` | The directory that holds `jobq/jobq.py` and `kb/kb.py`. |
-| `mount` | The data drive whose use is shown. |
+| `jobq_dir` | Optional: jobq's queue directory. |
+| `tools_dir` | Optional: the directory that holds `jobq/jobq.py` and `kb/kb.py`. |
+| `mount` | The drive whose use is shown (default `/`). |
 | `projects` | A list of `{"name", "path", "status"}`. Each project's branches and open pull requests are shown. With `"status": true`, its `docs/STATUS.md` is also read. |
 | `web` | Optional: `{"host", "port"}` for the phone page. |
 
@@ -173,12 +188,12 @@ Scholar Inbox API, RSS feeds, Hacker News (hourly) ─────────�
 python3 -m pytest -q
 ```
 
-The tests need no GPU and no network. The test that draws the whole window is skipped when jobq is not installed.
+The tests need no GPU, no network and no jobq.
 
 ## To do
 
-- Make jobq and kb optional, so the board runs with only the session panel and the hardware panels.
 - An English interface.
+- Other desktops than GNOME on X11 (the floating card and the tray are untested elsewhere).
 
 ## License
 

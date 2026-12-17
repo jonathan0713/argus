@@ -20,14 +20,16 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fallback  # noqa: E402
+
 _NEW_CONFIG = Path.home() / ".config" / "argus" / "config.json"
 _OLD_CONFIG = Path.home() / ".config" / "workbench-board" / "config.json"
 CONFIG_PATH = Path(os.environ.get("ARGUS_CONFIG") or os.environ.get("WORKBENCH_BOARD_CONFIG")
                    or (_OLD_CONFIG if _OLD_CONFIG.exists() and not _NEW_CONFIG.exists() else _NEW_CONFIG))
-DEFAULTS = {"title": "Argus", "tools_dir": "", "jobq_dir": "/media/you/DATA/jobq",
-            "mount": "/media/you/DATA", "projects": []}
+DEFAULTS = {"title": "Argus", "tools_dir": "", "jobq_dir": "", "mount": "/", "projects": []}
 
-jobq = kb = None   # jobq.py and kb.py, loaded from the config's tools_dir (they live with the jobq queue's checkout)
+jobq = kb = None   # jobq.py and kb.py from the config's tools_dir, else fallback.py's smaller versions
 
 
 def load_config(path: Path | None = None) -> dict:
@@ -43,15 +45,27 @@ def load_config(path: Path | None = None) -> dict:
 
 
 def load_tools(tools_dir: str | Path) -> None:
-    """Import jobq and kb from <tools_dir>/jobq and <tools_dir>/kb (once)."""
+    """Import jobq and kb from <tools_dir>/jobq and <tools_dir>/kb (once); without them, fallback.py stands in."""
     global jobq, kb
-    if jobq is not None or not tools_dir:
+    if jobq is not None:
         return
-    for sub in ("kb", "jobq"):
-        sys.path.insert(0, str(Path(tools_dir).expanduser() / sub))
-    import jobq as _jobq  # noqa: E402
-    import kb as _kb  # noqa: E402
-    jobq, kb = _jobq, _kb
+    jobq = kb = fallback
+    if not tools_dir:
+        return
+    for sub, name in (("jobq", "jobq"), ("kb", "kb")):
+        folder = Path(tools_dir).expanduser() / sub
+        if not (folder / f"{name}.py").is_file():
+            continue
+        sys.path.insert(0, str(folder))
+        try:
+            module = __import__(name)
+        except Exception as exc:          # a broken copy must not take the board down
+            print(f"argus: {name} from {folder} not used ({exc}); using the built-in version", file=sys.stderr)
+            continue
+        if name == "jobq":
+            jobq = module
+        else:
+            kb = module
 
 
 AGENT_STATE = Path(os.environ.get("ARGUS_STATE") or os.environ.get("AGENT_BOARD_STATE")
@@ -77,6 +91,8 @@ def stamp(ts: float | None) -> str:
 # ---------------------------------------------------------------- jobq
 
 def load_jobs(qdir: Path) -> list[dict]:
+    if not str(qdir) or str(qdir) == "." or not (Path(qdir) / "jobs").is_dir():
+        return []                          # no queue configured
     jobs = []
     for path in (qdir / "jobs").glob("*.json"):
         try:
@@ -197,7 +213,7 @@ def disk(mount: str) -> dict:
         return {}
     total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
     return {"data_used_gb": round((total - free) / 2**30), "data_total_gb": round(total / 2**30),
-            "data_pct": round(100 * (total - free) / total)}
+            "data_pct": round(100 * (total - free) / total), "disk_name": Path(mount).name or "磁碟"}
 
 
 def gpu_free_gb() -> float | None:

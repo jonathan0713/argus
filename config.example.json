@@ -1,11 +1,8 @@
 {
   "title": "Argus",
-  "jobq_dir": "/path/to/jobq",
-  "tools_dir": "/path/to/tools",
   "mount": "/",
   "projects": [
-    {"name": "my-project", "path": "/home/you/code/my-project", "status": true},
+    {"name": "my-project", "path": "/home/you/code/my-project"},
     {"name": "other", "path": "/home/you/code/other"}
-  ],
-  "web": {"host": "100.x.y.z", "port": 8780}
+  ]
 }

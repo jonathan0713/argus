@@ -292,7 +292,7 @@ def tiles(data: dict) -> list[tuple[str, object, bool]]:
     return [("24 小時內失敗", s["failed_24h"], s["failed_24h"] > 0), ("24 小時內完成", s["done_24h"], False),
             ("未推送的分支", s["unpushed_branches"], False), ("開啟中的 PR", s["open_prs"], False),
             *([("STATUS 未收進", s["status_pending"], s["status_pending"] > 0)] if s.get("status_kept", True) else []),
-            ("DATA 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False),
+            (f"{s.get('disk_name') or 'DATA'} 用量 %", s.get("data_pct"), (s.get("data_pct") or 0) >= 85), ("GPU 可用 G", s.get("gpu_free_gb"), False),
             ("GPU 溫度 °C", s.get("gpu_c"), any((t["hot"] or t.get("slowed")) and t["name"].startswith("GPU")
                                               for t in data.get("temps", [])))]
 
@@ -1555,8 +1555,9 @@ def run_app(a) -> int:
                 number = text("—" if value is None else value, "num")
                 number.setToolTip({"STATUS 未收進": "有結果已經 commit，但 STATUS 頁還沒寫進去的 commit 數",
                                    "未推送的分支": "超過一天還沒推上 GitHub 的分支數",
-                                   "DATA 用量 %": "DATA 磁碟已使用的比例；85 % 以上會變紅",
-                                   "GPU 可用 G": "現在 GPU 還空著的記憶體；訓練大約需要 14 G",
+                                   f"{data['summary'][0].get('disk_name') or 'DATA'} 用量 %":
+                                       "設定裡那顆磁碟已使用的比例；85 % 以上會變紅",
+                                   "GPU 可用 G": "現在 GPU 還空著的記憶體",
                                    "GPU 溫度 °C": f"GPU 現在的溫度；連續 30 秒在 {sn.GPU_HOT_C} °C 以上，"
                                                   "或驅動回報它因過熱自動降速時，變紅並通知"}.get(name, name))
                 if bad:
