@@ -147,7 +147,9 @@ def test_app_draws_without_a_display(tmp_path):
     except ImportError:
         pytest.skip("PyQt5 is not installed for this Python")
     (tmp_path / "jobq/jobs").mkdir(parents=True)
-    tools = json.loads((Path(__file__).parent / "config.example.json").read_text())["tools_dir"]
+    if sn.jobq is None:
+        pytest.skip("jobq and kb are not on this machine (tools_dir)")
+    tools = str(Path(sn.jobq.__file__).resolve().parent.parent)
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"tools_dir": tools, "jobq_dir": str(tmp_path / "jobq"), "mount": str(tmp_path),
                                "projects": [{"name": "here", "path": str(Path(__file__).parent)}]}))

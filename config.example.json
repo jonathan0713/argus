@@ -1,12 +1,11 @@
 {
   "title": "Argus",
+  "jobq_dir": "/path/to/jobq",
   "tools_dir": "/path/to/tools",
-  "jobq_dir": "/media/you/DATA/jobq",
-  "mount": "/media/you/DATA",
+  "mount": "/",
   "projects": [
-    {"name": "lab", "path": "/home/you/code/my-project", "status": true},
-    {"name": "project-b", "path": "/home/you/code/project-b"},
-    {"name": "project-c", "path": "/home/you/code/project-c"},
-    {"name": "project-d", "path": "/home/you/code/project-d"}
-  ]
+    {"name": "my-project", "path": "/home/you/code/my-project", "status": true},
+    {"name": "other", "path": "/home/you/code/other"}
+  ],
+  "web": {"host": "100.x.y.z", "port": 8780}
 }

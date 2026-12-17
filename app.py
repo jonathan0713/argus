@@ -402,7 +402,7 @@ def launcher_paths(autostart: bool) -> list[Path]:
 
 
 def legacy_launchers() -> list[Path]:
-    """Launchers under the board's earlier names (the lab checkout's copy, then workbench-board)."""
+    """Launchers under the board's earlier names (an earlier copy kept in another repository, then workbench-board)."""
     return [p for old in LEGACY_IDS for p in (Path.home() / ".local/share/applications" / f"{old}.desktop",
                                               Path.home() / "Desktop" / f"{old}.desktop",
                                               Path.home() / ".config/autostart" / f"{old}.desktop") if p.exists()]
