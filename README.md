@@ -197,4 +197,4 @@ The tests need no GPU, no network and no jobq.
 
 ## License
 
-No license has been chosen yet.
+MIT. See [LICENSE](LICENSE).

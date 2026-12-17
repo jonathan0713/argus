@@ -186,4 +186,4 @@ python3 -m pytest -q
 
 ## 授權
 
-尚未選定授權條款。
+MIT。見 [LICENSE](LICENSE)。
