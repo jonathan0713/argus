@@ -1,189 +1,114 @@
-# Argus
+<h1 align="center">Argus</h1>
 
-[English](README.md)
+<p align="center">
+  <b>給一台塞滿 AI 代理的工作站用的任務中控台。</b><br>
+  一眼看出哪個 Claude Code session 需要你、GPU 在做什麼，以及佇列什麼時候跑完。
+</p>
 
-Argus 是一個小型桌面儀表板，給一台由多個 AI 寫程式代理（Claude Code session）和一個工作佇列共用 GPU 的 Linux
-工作站使用。它在一個視窗裡顯示：
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="#開始使用">開始使用</a> ·
+  <a href="docs/how-it-works.md">運作方式（英文）</a> ·
+  <a href="LICENSE">MIT</a>
+</p>
 
-- 哪些代理 session 需要你，哪些已經完成；
-- 佇列現在在跑什麼、那個工作預計何時結束，以及接下來跑什麼；
-- 被機器擋住的工作（等 GPU 或 RAM 太久，或因記憶體不足而失敗）；
-- 過熱的硬體（GPU、CPU、SSD）；
-- 一份簡短的閱讀清單：你的 Scholar Inbox 論文摘要，以及這一週 AI 與機器人的重大新聞。
+<p align="center"><img src="docs/screenshots/board.png" alt="Argus 儀表板" width="900"></p>
 
-Argus 只讀取。它從不啟動、停止或更改任何工作或 session。
+---
 
-名字來自 Argus Panoptes，希臘神話中有一百隻眼睛的守望者。
+你開著五個 Claude Code session，GPU 上跑著一個訓練，後面還排著兩個評估。有一個 session 已經等你核准指令二十分鐘了。
+另一個一小時前就做完了。而你昨晚排的那個工作根本沒開始，因為有別的東西占著 GPU。
 
-> **狀態：個人工具，照原樣開放。** 介面是繁體中文。它是圍繞一個工作佇列 jobq（未公開）寫的，沒有它也能用：見
-> [沒有 jobq 時](#沒有-jobq-時)。
+Argus 把這些全放進一個視窗，並在有事需要你時告訴你。
 
-## 你會看到什麼
+## 它能做什麼
 
-**Session。** 每個近期的 Claude Code session 佔一行，帶一個彩色圓點，像側邊欄的一個項目：
+### 每個 session 一行
 
-| 圓點 | 意思 |
-|---|---|
-| 實心黃 | 在等你：一個權限、一個問題，或一份待核准的計畫 |
-| 實心藍 | 這一輪已完成，它啟動的東西都沒有在跑：該回覆了 |
-| 空心藍圈 | 它已經回覆，但它啟動的工作或背景任務還在跑 |
-| 空心灰圈 | 工作中 |
+每個 Claude Code session 一行，配一個彩色圓點，像側邊欄一樣：
 
-- 點一行會在 Claude 桌面 App 裡打開那段對話。
-- ▸ 顯示這個 session 的工作、失敗和未推送的分支。
-- × 隱藏這個 session，直到它的下一個事件。
-- 滑鼠移到 session 上會框出它的工作，移到工作上會框出它的 session。
-- 黃色與藍色的行會閃爍，直到你把滑鼠移上去。
-- Argus 不是作用中視窗時，右上角會有一張小卡片浮在其他視窗上方。它不會搶走鍵盤。
+- 🟡 **黃色**：在等你（一個權限、一個問題、一份計畫）；
+- 🔵 **藍色**：做完了，該你回覆了；
+- **藍色空心圈**：它已經回覆，但它啟動的工作還在跑；
+- **灰色空心圈**：工作中。
 
-**佇列。** 正在跑的工作畫成像一趟航班：開始時間、預計結束、表示進度的標記，以及準時或延誤。下方的佇列是一張
-出發時刻表。
+點一行就直接跳進 Claude 桌面 App 裡的那段對話。
 
-**告警。** 最上方的紅字，加上一則會停留在畫面上的桌面通知：
+### 它會找到你
 
-- **工作卡住。** 某條閒置隊伍的下一個工作，等 RAM、GPU 記憶體、GPU 鎖或資料碟已達 10 分鐘以上。或者某個工作
-  因記憶體不足而失敗（資源預檢、CUDA 記憶體不足、記憶體上限），並擋住它後面的工作。那一行會寫出原因、多久、
-  擋住什麼，以及哪些程序占著 GPU。當工作開始、被取消或重試，或被擋住的步驟重新排入佇列時，它就會消失。
-- **溫度。** 以下任一項，連續兩次讀取都出現：
-  - GPU 達到或超過 83 °C，或因過熱而自行降速；
-  - CPU 與其臨界溫度相差 5 °C 以內；
-  - SSD 超過它的警告溫度。
+當某個 session 需要你、而你正在別的視窗時，一張小卡片會浮在畫面上。它從不搶走鍵盤。
 
-**閱讀。** 透過 Scholar Inbox 的使用者 API 取得最新摘要，以及 AI 與機器人的重大新聞。新聞來自實驗室部落格、
-機器人媒體，以及 Hacker News 上 300 分以上、宣布新發布的文章。最多每小時抓取一次。
+<p><img src="docs/screenshots/floating-card.png" alt="浮動卡片" width="380"></p>
 
-**手機上。** 一個可選的唯讀網頁，內容相同。見[手機網頁](#手機網頁)。
+### 像機場出發看板一樣的佇列
 
-## 需求
+正在跑的工作會像一趟航班那樣顯示：何時出發、何時抵達，以及是否準時。下方是接下來要跑的工作，以及它們何時開始。
 
-- 有桌面環境的 Linux。在 Ubuntu 22.04、GNOME on X11 上測試過。
-- 系統的 Python 3 加上 PyQt5（Debian 與 Ubuntu 上是 `python3-pyqt5`）。
-- [Claude Code](https://claude.com/claude-code)，用於 session 面板。點一下就打開對話的連結需要 Claude 桌面 App。
-- 可選：
-  - `nvidia-smi`，用於 GPU 記憶體與溫度；
-  - `git` 與 `gh`，用於分支與 pull request；
-  - [Tailscale](https://tailscale.com)，用於手機網頁。
-- 其他都不需要：不安裝任何套件，除了可選的 Scholar Inbox key 之外也不需要任何帳號。
+### 幫你省下一整晚的告警
 
-## 安裝
+- **工作卡住。** 某個工作等 GPU 或 RAM 已經十分鐘，或是因記憶體不足而失敗，正擋著後面的工作。Argus 會說明原因、
+  擋住了什麼，以及是哪個程序占著 GPU。
+- **太熱。** GPU、CPU 或某顆 SSD 溫度過高，或 GPU 正在自行降速。
 
-```bash
-git clone https://github.com/jonathan0713/argus.git
-cd argus
-mkdir -p ~/.config/argus
-cp config.example.json ~/.config/argus/config.json   # 然後編輯它
-python3 hooks/install.py            # 顯示它會加入的 Claude Code hook
-python3 hooks/install.py --apply    # 備份 ~/.claude/settings.json 並加入
-/usr/bin/python3 app.py             # 執行
-/usr/bin/python3 app.py --install --autostart   # 應用程式選單項目、桌面圖示、登入時啟動
-```
+兩種告警都會留在畫面上，直到你處理為止。
 
-這個 hook（`hooks/agent_event.py`）把每個 session 的狀態寫到 `~/.local/state/argus/sessions/`。它不輸出任何東西，
-所以不會在模型的 context 裡加入任何內容，也不花 token。它一律以 0 結束，約需 20 毫秒。
-`python3 hooks/install.py --remove` 會把 hook 移除，`app.py --uninstall` 會移除啟動器。
+### 在你的手機上
 
-### 鍵盤快捷鍵
+打開手機網頁，就能在你自己的 Tailscale 網路內隨處查看儀表板。它是唯讀的，網際網路上連不到。
 
-`app.py --toggle` 會把正在執行的儀表板帶到最前面，若已在最前面則隱藏它。在 GNOME 上，以下指令把它綁到 Ctrl+Alt+A：
+<p><img src="docs/screenshots/phone.png" alt="手機網頁" width="260"></p>
+
+### 等待時有東西可讀
+
+你的 [Scholar Inbox](https://www.scholar-inbox.com) 論文推薦，以及這一週 AI 與機器人的重大新聞。
+
+### 它只負責看
+
+Argus 從不啟動、停止或更改任何工作或 session。它負責讀取；由你決定。
+
+## 開始使用
+
+你需要有桌面環境的 Linux，以及裝了 PyQt5 的 Python 3（Ubuntu 上是 `sudo apt install python3-pyqt5`）。
 
 ```bash
-P=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/argus/
-S=org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P
-gsettings set $S name Argus
-gsettings set $S command "/usr/bin/python3 $PWD/app.py --toggle"
-gsettings set $S binding '<Primary><Alt>a'
-gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['$P']"   # 取代整份清單
+git clone https://github.com/jonathan0713/argus.git && cd argus
+python3 hooks/install.py --apply                  # 讓 Argus 看得到你的 Claude Code session
+/usr/bin/python3 app.py --install --autostart     # 加進應用程式選單，並在登入時啟動
 ```
 
-最後一行會取代你的自訂快捷鍵清單。如果你已經有一些，請改為把 `$P` 加進現有的清單。
+接著從應用程式選單打開 **Argus**。要列出你的專案，把 `config.example.json` 複製到 `~/.config/argus/config.json` 再編輯它。
 
-## 沒有 jobq 時
+可選的額外功能：
 
-Argus 是和作者的兩個輔助模組一起寫的：`jobq.py`（工作佇列）與 `kb.py`（git 與 STATUS 的輔助函式）。`tools_dir`
-指向它們時，Argus 會使用它們；否則改用 `fallback.py` 裡自己較小的版本：
+- **快捷鍵。** `app.py --toggle` 會把 Argus 帶到最前面，或把它隱藏。把它綁到一個按鍵上，例如 Ctrl+Alt+A。
+  GNOME 的指令在[運作方式](docs/how-it-works.md#keyboard-shortcut)裡。
+- **手機網頁。** 在設定檔裡加上 `"web": {"host": "<你的 Tailscale 位址>", "port": 8780}`。
+- **論文。** 把你的 Scholar Inbox API key 放進 `~/.config/argus/scholar_inbox_key`。
 
-| 面板 | 有 jobq 與 kb | 沒有它們 |
-|---|---|---|
-| Session、溫度告警、閱讀、手機網頁 | 完整 | 完整 |
-| 分支與 pull request | 完整 | 完整；squash 合併的分支可能顯示為未合併 |
-| 佇列 | jobq 的排程，用過去的執行時間估計 | 沒有佇列目錄時是空的；jobq 格式的目錄會得到一個依宣告分鐘數的較簡單排程 |
-| 工作卡住告警 | 完整 | 只在有 jobq 格式的佇列目錄時 |
-| STATUS 頁面 | 會讀取 | 不讀取 |
+## 常見問題
 
-jobq 格式的佇列目錄包含 `jobs/<id>.json`（欄位如 `id`、`name`、`state`、`lane`、`started`、`ended`、`expect_min`、
-`after`、`wait_reason`）與 `logs/<id>.log`。
+**它會花 token 嗎？**
+不會。hook 只寫一個小檔案，不輸出任何東西，所以不會有任何內容送到模型。
 
-## 設定
+**我需要工作佇列嗎？**
+不需要。session、溫度告警、分支、pull request、手機網頁和閱讀清單都能單獨運作。如果你使用
+[jobq](docs/how-it-works.md#without-jobq) 的佇列格式，佇列面板也會亮起來。
 
-設定檔在 `~/.config/argus/config.json`；設定 `$ARGUS_CONFIG` 可以改用其他路徑。`config.example.json` 是範本。
+**手機網頁安全嗎？**
+它只在你的 Tailscale 位址上監聽，所以只有你自己已登入的裝置打得開。它不能執行任何東西，也不顯示檔案路徑。
 
-| 鍵 | 內容 |
-|---|---|
-| `title` | 顯示在視窗、系統列與啟動器上的名稱。 |
-| `jobq_dir` | 可選：jobq 的佇列目錄。 |
-| `tools_dir` | 可選：放 `jobq/jobq.py` 與 `kb/kb.py` 的目錄。 |
-| `mount` | 要顯示用量的磁碟（預設 `/`）。 |
-| `projects` | 一份 `{"name", "path", "status"}` 清單。會顯示每個專案的分支與開啟中的 pull request。設 `"status": true` 時，也會讀取它的 `docs/STATUS.md`。 |
-| `web` | 可選：手機網頁的 `{"host", "port"}`。 |
+**它在哪裡能跑？**
+它是在 Ubuntu 22.04 與 GNOME 上開發和測試的。其他 Linux 桌面應該也能用，但浮動卡片和系統列圖示在那些環境沒有測試過。
+介面目前是繁體中文。
 
-Scholar Inbox 的 key 放在 `~/.config/argus/scholar_inbox_key`（一行，`chmod 600`），或放在
-`$SCHOLAR_INBOX_API_KEY`。它只會送到 `api.scholar-inbox.com`。沒有 key 時，論文清單會是空的。
+**可以移除嗎？**
+執行 `python3 hooks/install.py --remove` 和 `app.py --uninstall`。
 
-## 手機網頁
+## 路線圖
 
-設定檔裡有 `"web": {"host": "<這台機器的 Tailscale 位址>", "port": 8780}` 時，正在執行的儀表板會在
-`http://<host>:8780/` 提供一個唯讀網頁，每 15 秒更新一次。
-
-- 它只在那一個位址上監聽。代表所有網路介面的 host（`0.0.0.0`、`::` 或空白）會被拒絕，所以只有你自己在同一個
-  tailnet 上的裝置連得到這個網頁，區網或網際網路都連不到。
-- 它沒有任何操作，也沒有檔案路徑或對話連結。
-- 啟動時如果位址還不存在（例如登入時 Argus 比 Tailscale 先啟動），它每 30 秒重試一次。
-
-在手機上安裝 Tailscale，登入同一個帳號，打開這個位址，再把它加到主畫面。
-
-## 按鍵與選項
-
-| 按鍵或選項 | 作用 |
-|---|---|
-| Ctrl + / Ctrl − / Ctrl 0 | 文字大小（會記住） |
-| Ctrl+1 … Ctrl+4 | 切換頁面 |
-| Ctrl+M | 一行的置頂小條 |
-| F5 / Ctrl+Q | 立刻重新讀取 / 結束 |
-| `--small` | 以一行小條啟動 |
-| `--snapshot-png <file>` | 把視窗畫一次存成 PNG 後結束（搭配 `QT_QPA_PLATFORM=offscreen`） |
-| `BOARD_NOTIFY=` | 關閉桌面通知 |
-| `snapshot.py --out <file>` | 把儀表板的資料寫成 JSON |
-
-## 運作方式
-
-```
-Claude Code hooks ──> ~/.local/state/argus/sessions/*.json ──┐
-session transcripts (background tasks) ──────────────────────┤
-jobq job files ──────────────────────────────────────────────┼─> snapshot.py ─> app.py (window, tray, notices)
-git / gh, docs/STATUS.md ────────────────────────────────────┤                    └─> web.py (phone page)
-nvidia-smi, /sys/class/hwmon, /proc, df ─────────────────────┤
-Scholar Inbox API, RSS feeds, Hacker News (hourly) ──────────┘   feeds.py, cached in ~/.cache/argus/
-```
-
-- Argus 在背景執行緒裡每 30 秒讀取一次全部資料，hook 寫入後一秒內也會重新讀取。分支與 pull request 每 5 分鐘
-  讀取一次。
-- 它不保存資料庫。除了視窗設定與新聞快取，它唯一寫入的檔案是 `dismissed.json`，也就是被隱藏的 session 清單。
-- 點一個 session 會打開 `claude://code/continue?session=local_…`。Argus 從 `~/.config/Claude/claude-code-sessions`
-  找到桌面 App 給這個 session 的 id。終端機裡的 session 沒有這種連結，所以點一下會改為展開它的細節。
-
-## 測試
-
-```bash
-python3 -m pytest -q
-```
-
-測試不需要 GPU、網路，也不需要 jobq。
-
-## 待辦
-
-- 英文介面。
-- GNOME on X11 以外的桌面（浮動卡片與系統列在其他環境沒有測試過）。
+- 英文介面
+- 經過測試的 KDE 與 Wayland 支援
 
 ## 授權
 
-MIT。見 [LICENSE](LICENSE)。
+[MIT](LICENSE)
