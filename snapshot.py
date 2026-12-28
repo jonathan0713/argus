@@ -206,6 +206,12 @@ def status_decisions(text: str) -> list[dict]:
 
 # ---------------------------------------------------------------- the machine
 
+def drive_ready(mount: str) -> bool:
+    """False while the drive is not there yet: no mount point, or udisks made its folder (root only) but has not
+    mounted it. At login that takes a few seconds, and reading in between fails with PermissionError."""
+    return os.access(mount, os.R_OK | os.X_OK)
+
+
 def disk(mount: str) -> dict:
     try:
         st = os.statvfs(mount)

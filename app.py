@@ -34,6 +34,7 @@ import web  # noqa: E402
 import snapshot as sn  # noqa: E402
 
 REFRESH_SECONDS, SLOW_SECONDS, STALE_SECONDS = 30, 300, 180
+DRIVE_WAIT_SECONDS, DRIVE_POLL_MS = 60, 1000   # started at login before the drive is mounted: wait, then read anyway
 DONE_NOTIFY_MINUTES = 3     # a finished turn is announced only when it ran at least this long
 APP_ID = "argus"
 LEGACY_IDS = ("workbench-board", "lab-board")   # earlier names: launchers to remove, settings to carry over
@@ -503,16 +504,22 @@ def run_app(a) -> int:
     class Fetcher(QtCore.QObject):
         fetched = QtCore.pyqtSignal(dict)
         failed = QtCore.pyqtSignal(str)
+        waiting = QtCore.pyqtSignal(str)
 
         def __init__(self):
             super().__init__()
-            self.slow, self.slow_at = None, 0.0
+            self.started = time.time()
+            self.slow, self.slow_at = None, 0.0     # slow stays None until the first read that worked
             self.temps = None           # the last read's temperatures: a part is hot only over two reads
             self.feeds = feeds.cached()
 
         @QtCore.pyqtSlot()
         def fetch(self):
             now = time.time()
+            if (self.slow is None and not a.snapshot_png and now - self.started < DRIVE_WAIT_SECONDS
+                    and not sn.drive_ready(a.cfg["mount"])):
+                self.waiting.emit(Path(a.cfg["mount"]).name)
+                return
             try:
                 slow = self.slow if now - self.slow_at < SLOW_SECONDS else None
                 data = sn.snapshot(a.cfg["projects"], a.jobq_dir, a.cfg["mount"], now, slow=slow, prev_temps=self.temps)
@@ -1184,6 +1191,9 @@ def run_app(a) -> int:
             self.tabs.idClicked.connect(self.go)
             bar.addStretch(1)
             self.fresh = text(name="faint")
+            self.drive_timer = QtCore.QTimer(self)
+            self.drive_timer.setSingleShot(True)
+            self.drive_timer.timeout.connect(self.request.emit)
             self.clock = text(name="clock")
             more = QtWidgets.QToolButton()
             more.setObjectName("more")
@@ -1594,6 +1604,11 @@ def run_app(a) -> int:
             self.setWindowIcon(self.icon(kind))
             self.tick()
 
+        def on_waiting(self, drive):
+            self.fresh.setText(f"等 {drive} 磁碟掛上…")
+            self.fresh.setStyleSheet(f"color: {C['faint']}")
+            self.drive_timer.start(DRIVE_POLL_MS)
+
         def on_error(self, message):
             self.fresh.setText(f"讀取失敗：{message}")
             self.fresh.setStyleSheet(f"color: {C['bad']}")
@@ -1618,6 +1633,7 @@ def run_app(a) -> int:
     window.request.connect(fetcher.fetch)
     fetcher.fetched.connect(window.on_data)
     fetcher.failed.connect(window.on_error)
+    fetcher.waiting.connect(window.on_waiting)
     thread.start()
 
     if a.snapshot_png:                      # draw once without a display, for a check of the layout

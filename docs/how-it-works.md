@@ -116,7 +116,7 @@ The config lives at `~/.config/argus/config.json`; set `$ARGUS_CONFIG` to use an
 | `title` | The name shown in the window, the tray and the launcher. |
 | `jobq_dir` | Optional: jobq's queue directory. |
 | `tools_dir` | Optional: the directory that holds `jobq/jobq.py` and `kb/kb.py`. |
-| `mount` | The drive whose use is shown (default `/`). |
+| `mount` | The drive whose use is shown (default `/`). If it is not mounted yet when Argus starts (for example, at login), Argus waits for it for up to a minute before its first read. |
 | `projects` | A list of `{"name", "path", "status"}`. Each project's branches and open pull requests are shown. With `"status": true`, its `docs/STATUS.md` is also read. |
 | `web` | Optional: `{"host", "port"}` for the phone page. |
 

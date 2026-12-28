@@ -139,6 +139,18 @@ def test_app_tables_translate_states_and_leave_main_out():
     assert ("24 小時內失敗", 2, True) in app.tiles(SNAP) and ("DATA 用量 %", 74, False) in app.tiles(SNAP)
 
 
+def test_drive_is_not_ready_until_it_is_mounted(tmp_path):
+    drive = tmp_path / "DATA"
+    assert not sn.drive_ready(str(drive))                 # no mount point yet
+    drive.mkdir(mode=0o000)                               # udisks made the folder, for root only, and is still mounting
+    try:
+        if __import__("os").getuid():                     # root reads it anyway
+            assert not sn.drive_ready(str(drive))
+    finally:
+        drive.chmod(0o700)
+    assert sn.drive_ready(str(drive))
+
+
 def test_app_draws_without_a_display(tmp_path):
     import subprocess
     pytest = __import__("pytest")
